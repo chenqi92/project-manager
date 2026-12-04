@@ -123,18 +123,26 @@ function fixture(): VaultData {
 }
 
 function mount(ui: React.ReactElement) {
+  const host = document.createElement('div');
+  const switcherSlot = document.createElement('div');
+  switcherSlot.id = 'home-board-switcher-slot';
+  const actionsSlot = document.createElement('div');
+  actionsSlot.id = 'home-board-actions-slot';
   const container = document.createElement('div');
-  document.body.appendChild(container);
+  host.append(switcherSlot, actionsSlot, container);
+  document.body.appendChild(host);
   const root = createRoot(container);
   act(() => {
     root.render(ui);
   });
   return {
-    container,
-    cleanup: () =>
+    container: host,
+    cleanup: () => {
       act(() => {
         root.unmount();
-      }),
+      });
+      host.remove();
+    },
   };
 }
 

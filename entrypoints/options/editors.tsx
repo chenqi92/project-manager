@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Button, Input, Label, Modal, Select, Toggle, cx } from '@/components/ui';
+import { normalizeLinkUrl } from '@/lib/autofill';
 import { decodeQrImage } from '@/lib/qr';
 import type {
   Account,
@@ -633,14 +634,14 @@ export function LinkEditor({
           onClick={() => {
             const urls = extraUrls
               .split('\n')
-              .map((u) => u.trim())
+              .map((u) => normalizeLinkUrl(u))
               .filter(Boolean);
             onSave({
               name: name.trim(),
               envKind,
               envName: envName.trim() || ENV_KIND_LABELS[envKind],
               matchMode: matchMode === 'origin' ? undefined : matchMode,
-              url: url.trim(),
+              url: normalizeLinkUrl(url),
               note: note.trim() || undefined,
               urls: urls.length ? urls : undefined,
               gitRepos: cleanRepos(repos),

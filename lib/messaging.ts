@@ -73,6 +73,8 @@ export type Msg =
       driveType: 'google-drive' | 'onedrive' | 'dropbox';
       clientId: string;
       clientSecret?: string;
+      authMode?: 'chrome' | 'custom';
+      forceRefresh?: boolean;
     }
   | {
       type: 'sync:synologyAuthorize';
@@ -248,7 +250,17 @@ export const api = {
     driveType: 'google-drive' | 'onedrive' | 'dropbox',
     clientId: string,
     clientSecret?: string,
-  ) => send<{ refreshToken: string }>({ type: 'sync:oauthAuthorize', driveType, clientId, clientSecret }),
+    authMode?: 'chrome' | 'custom',
+    forceRefresh?: boolean,
+  ) =>
+    send<{ refreshToken?: string; chromeAuthorized?: boolean }>({
+      type: 'sync:oauthAuthorize',
+      driveType,
+      clientId,
+      clientSecret,
+      authMode,
+      forceRefresh,
+    }),
   syncSynologyAuthorize: (
     baseUrl: string,
     account: string,

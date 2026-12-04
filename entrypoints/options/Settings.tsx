@@ -13,6 +13,7 @@ import {
   Toggle,
 } from '@/components/ui';
 import { useDialog } from '@/components/Dialog';
+import { canonicalHost } from '@/lib/autofill';
 import { allLinks } from '@/lib/search';
 import { toB64 } from '@/lib/crypto';
 import { api } from '@/lib/messaging';
@@ -87,21 +88,28 @@ export function Settings({
   const silencedLinks = allLinks(data).filter(({ link }) => link.autoAssist === false);
   const restoreLink = (linkId: string) =>
     setSetting((d) => {
-      for (const { link } of allLinks(d)) {
-        if (link.id === linkId) delete link.autoAssist;
+      const now = Date.now();
+      for (const { link, project } of allLinks(d)) {
+        if (link.id === linkId) {
+          delete link.autoAssist;
+          link.updatedAt = now;
+          project.updatedAt = Math.max(project.updatedAt, now);
+        }
       }
     });
   const orphanMutes = [
-    ...new Map((data.settings.assistMutedOrigins ?? []).map((o) => [hostOfOrigin(o), o])).values(),
+    ...new Map(
+      (data.settings.assistMutedOrigins ?? []).map((o) => [canonicalHost(o) ?? hostOfOrigin(o), o]),
+    ).values(),
   ];
   const unmuteSite = (origin: string) => {
-    const host = hostOfOrigin(origin);
-    setSetting(
-      (d) =>
-        void (d.settings.assistMutedOrigins = (d.settings.assistMutedOrigins ?? []).filter(
-          (o) => hostOfOrigin(o) !== host,
-        )),
-    );
+    const key = canonicalHost(origin) ?? hostOfOrigin(origin);
+    setSetting((d) => {
+      const next = (d.settings.assistMutedOrigins ?? []).filter(
+        (o) => (canonicalHost(o) ?? hostOfOrigin(o)) !== key,
+      );
+      d.settings.assistMutedOrigins = next.length ? next : undefined;
+    });
   };
   const anySilenced = silencedLinks.length > 0 || orphanMutes.length > 0;
   const autoSubmit = data.settings.autoSubmit === true;

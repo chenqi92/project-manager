@@ -1,11 +1,16 @@
-// Google Drive（appDataFolder 隐藏目录）/ OneDrive（应用专属文件夹）后端。
-// 密文存成单个文件；access_token 内存缓存、过期用 refresh_token 续。
-// 注意：Drive/OneDrive 需用户自带 client_id 并完成授权，属联调能力。
-import { refreshAccessToken } from '../oauth';
+// Google Drive（appDataFolder 隐藏目录）/ OneDrive（应用专属文件夹）/ Dropbox（App folder）后端。
+// 密文存成单个文件；Google Drive Chrome 模式由 chrome.identity.getAuthToken 托管令牌刷新，
+// 自定义模式与 OneDrive/Dropbox 的 access_token 内存缓存、过期用 refresh_token 续。
+import { getChromeGoogleToken, refreshAccessToken, removeChromeGoogleToken } from '../oauth';
 import type { EncryptedVault, OAuthDriveTarget } from '../types';
 import { PushResult, RemoteSnapshot, SyncProvider, SyncProviderError } from './types';
 
 const tokenCache = new Map<string, { accessToken: string; expiresAt: number }>();
+
+export function clearDriveTokenCache(targetId?: string): void {
+  if (targetId) tokenCache.delete(targetId);
+  else tokenCache.clear();
+}
 
 export function createOAuthDriveProvider(target: OAuthDriveTarget): SyncProvider {
   if (target.type === 'onedrive') return new OneDriveProvider(target);
@@ -38,11 +43,44 @@ abstract class BaseDriveProvider {
 // ------------------------------ Google Drive ------------------------------
 
 class GoogleDriveProvider extends BaseDriveProvider implements SyncProvider {
+  private get isChromeAuth(): boolean {
+    return this.t.type === 'google-drive' && this.t.authMode === 'chrome';
+  }
+
+  protected override async token(): Promise<string> {
+    if (!this.isChromeAuth) return super.token();
+    try {
+      return await getChromeGoogleToken(false);
+    } catch {
+      throw new SyncProviderError('Google 账号尚未在本浏览器授权，请编辑该目标并点击「授权」', 'auth');
+    }
+  }
+
+  private async authedFetch(url: string, init: RequestInit = {}): Promise<Response> {
+    const req = async (tok: string) =>
+      fetch(url, {
+        ...init,
+        headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${tok}` },
+      });
+
+    const tok = await this.token();
+    const first = await req(tok);
+    if (first.status !== 401) return first;
+
+    // 401 时清掉失效缓存令牌并重试一次
+    if (this.isChromeAuth) {
+      await removeChromeGoogleToken(tok);
+    } else {
+      tokenCache.delete(this.t.id);
+    }
+    const fresh = await this.token();
+    return req(fresh);
+  }
+
   private async findId(): Promise<string | null> {
     const q = encodeURIComponent(`name='${this.fileName.replace(/'/g, "\\'")}'`);
-    const r = await fetch(
+    const r = await this.authedFetch(
       `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)`,
-      { headers: { Authorization: `Bearer ${await this.token()}` } },
     );
     if (!r.ok) throw new SyncProviderError(`Drive 查询失败 ${r.status}`, 'http');
     const j = (await r.json()) as { files?: Array<{ id: string }> };
@@ -52,9 +90,7 @@ class GoogleDriveProvider extends BaseDriveProvider implements SyncProvider {
   async pull(): Promise<RemoteSnapshot | null> {
     const id = await this.findId();
     if (!id) return null;
-    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`, {
-      headers: { Authorization: `Bearer ${await this.token()}` },
-    });
+    const r = await this.authedFetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`);
     if (r.status === 404) return null;
     if (!r.ok) throw new SyncProviderError(`Drive 读取失败 ${r.status}`, 'http');
     const text = await r.text();
@@ -64,7 +100,6 @@ class GoogleDriveProvider extends BaseDriveProvider implements SyncProvider {
 
   async push(vault: EncryptedVault, expectedTag?: string): Promise<PushResult> {
     const id = await this.findId();
-    const token = await this.token();
     const blob = JSON.stringify(vault);
 
     if (!id) {
@@ -74,22 +109,19 @@ class GoogleDriveProvider extends BaseDriveProvider implements SyncProvider {
       const body =
         `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
         `--${boundary}\r\nContent-Type: application/json\r\n\r\n${blob}\r\n--${boundary}--`;
-      const r = await fetch(
+      const r = await this.authedFetch(
         'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',
         {
           method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': `multipart/related; boundary=${boundary}` },
+          headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
           body,
         },
       );
       if (!r.ok) throw new SyncProviderError(`Drive 创建失败 ${r.status}`, 'http');
     } else {
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      };
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (expectedTag) headers['If-Match'] = expectedTag;
-      const r = await fetch(
+      const r = await this.authedFetch(
         `https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`,
         { method: 'PATCH', headers, body: blob },
       );
@@ -103,14 +135,13 @@ class GoogleDriveProvider extends BaseDriveProvider implements SyncProvider {
   async remove(): Promise<void> {
     const id = await this.findId();
     if (!id) return;
-    await fetch(`https://www.googleapis.com/drive/v3/files/${id}`, {
+    await this.authedFetch(`https://www.googleapis.com/drive/v3/files/${id}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${await this.token()}` },
     });
   }
 
   async preflight() {
-    await this.token();
+    await this.findId();
     return { ok: true, warnings: [] };
   }
 }

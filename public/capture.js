@@ -275,6 +275,11 @@
   const beforePassword = (el, pw) =>
     !!(el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING);
 
+  const NON_TENANT_FALLBACK_RE =
+    /(lang|locale|language|i18n|country|region|area|phone|mobile|tel|dial|prefix|calling|currency|theme|timezone|语言|国家|地区|区号|时区|币种|主题|简体中文|繁體中文|中文|english|日本語|한국어)/i;
+  const NON_TENANT_VALUE_RE =
+    /^(\+?\d{1,4}|(zh|en|ja|ko|fr|de|es|ru|pt|it)([-_][a-z]{2,4})?|(中国|中国大陆|china|usa?|hong\s*kong|taiwan|japan|korea|singapore)\s*\+?\d{1,4}|简体中文|繁體中文|中文(\s*\(.*\))?|english(\s*\(.*\))?|日本語|한국어|français|deutsch|español)$/i;
+
   const tenantForPassword = (pw) => {
     const scope = pw.form || document;
     const scopes = scope === document ? [scope] : [scope, document];
@@ -301,13 +306,25 @@
       if (current !== scope) break;
     }
 
-    // 有些站点的租户选择器没有 name/label，只能根据登录表单里唯一的已选下拉兜底。
+    // 有些站点的租户选择器没有 name/label，只能根据登录表单里唯一的已选下拉兜底；
+    // 排除常见的语言切换与国家/手机区号下拉，避免把「+86 / 简体中文」误抓成租户触发重复保存。
     const dropdowns = [
       ...Array.from(scope.querySelectorAll('select')),
       ...customSelectControls(scope),
-    ].filter((el, index, all) =>
-      all.indexOf(el) === index && visible(el) && beforePassword(el, pw) && readTenantControl(el),
-    );
+    ].filter((el, index, all) => {
+      if (all.indexOf(el) !== index || !visible(el) || !beforePassword(el, pw)) return false;
+      const val = readTenantControl(el);
+      if (!val) return false;
+      const optLabel = el.tagName === 'SELECT' ? cleanTenantText(el.selectedOptions?.[0]?.textContent) : '';
+      if (
+        NON_TENANT_FALLBACK_RE.test(tenantFieldText(el)) ||
+        NON_TENANT_VALUE_RE.test(val) ||
+        (optLabel && NON_TENANT_VALUE_RE.test(optLabel))
+      ) {
+        return false;
+      }
+      return true;
+    });
     return dropdowns.length === 1 ? readTenantControl(dropdowns[0]) : '';
   };
 

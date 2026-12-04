@@ -17,10 +17,15 @@ const EXT_KEY =
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2GNVj5csTV9OvcVzMn4tzYW7rPvBZN2twUeZVe4fitMpD09sKzEDezOWIpndXL2b5VSj0nImWVfvP4YAf65HjwFhfiLoPWHvztViMr1RoANBF92N5uCJkVYDmYs3MNv2RZFJYJmn2rzQbv16THthLfTRzAv/tzRysuL4IRFKB3Z8V3xyZMvEOwNiLdCc+bKDUToD3tkhkqFbkyVwa1UD2fh1ktrs/S8bq9R9rlMO7gMK6JDSYK9PgjUF5DuAqryYlWYePVPbgYfnlxtX2ndis2v08REv9mOq9NhUEZ7bu5d/msMe98QLWfNEjbgbP1LeLANbfUAdPRFUD8SVmdPrkwIDAQAB';
 const STORE_BUILD = process.env.STORE_BUILD === '1';
 
+// Google Drive 同步用的「Chrome 扩展」类型 OAuth client_id（公开非机密、无 client_secret），
+// 绑定固定扩展 ID oiijkibofmpjgiojfidjagnndojplkdm，由 chrome.identity.getAuthToken() 托管令牌。
+const GOOGLE_CHROME_OAUTH_CLIENT_ID =
+  '138530884390-2nrqq7e1ah0me6bnc478gba1e3i2ds6r.apps.googleusercontent.com';
+
 // WXT config. https://wxt.dev
 export default defineConfig({
   modules: ['@wxt-dev/module-react'],
-  manifest: {
+  manifest: ({ browser }) => ({
     name: '项目环境管家',
     short_name: 'EnvManager',
     description:
@@ -58,6 +63,15 @@ export default defineConfig({
     optional_host_permissions: ['https://*/*', 'http://*/*'],
     // 商店首发包（STORE_BUILD=1）不带 key；本地构建带 key 以固定 ID。
     ...(STORE_BUILD ? {} : { key: EXT_KEY }),
+    // Chromium 专用：Chrome 原生 Google Drive OAuth（Chrome 扩展类型客户端，无 client_secret）。
+    ...(browser !== 'firefox' && GOOGLE_CHROME_OAUTH_CLIENT_ID
+      ? {
+          oauth2: {
+            client_id: GOOGLE_CHROME_OAUTH_CLIENT_ID,
+            scopes: ['https://www.googleapis.com/auth/drive.appdata'],
+          },
+        }
+      : {}),
     action: { default_title: '项目环境管家' },
     // 地址栏输入 "env" + 空格 即可搜索金库。
     omnibox: { keyword: 'env' },
@@ -85,7 +99,7 @@ export default defineConfig({
     content_security_policy: {
       extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
     },
-  },
+  }),
   vite: () => ({
     plugins: [tailwindcss()],
   }),

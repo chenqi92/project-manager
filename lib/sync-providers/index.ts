@@ -44,11 +44,13 @@ export function originsFor(target: SyncTarget): string[] {
     case 'gitee':
       return [originPattern(target.apiBase || 'https://gitee.com/api/v5')];
     case 'google-drive':
-      return [
-        'https://www.googleapis.com/*',
-        'https://oauth2.googleapis.com/*',
-        'https://accounts.google.com/*',
-      ];
+      return target.authMode === 'chrome'
+        ? ['https://www.googleapis.com/*']
+        : [
+            'https://www.googleapis.com/*',
+            'https://oauth2.googleapis.com/*',
+            'https://accounts.google.com/*',
+          ];
     case 'onedrive':
       return ['https://graph.microsoft.com/*', 'https://login.microsoftonline.com/*'];
     case 'dropbox':
@@ -109,7 +111,10 @@ export function toTargetView(target: SyncTarget, states: SyncStateMap): SyncTarg
 }
 
 function authorizedOf(target: SyncTarget): boolean | undefined {
-  if (target.type === 'google-drive' || target.type === 'onedrive' || target.type === 'dropbox') {
+  if (target.type === 'google-drive') {
+    return target.authMode === 'chrome' ? Boolean(target.chromeAuthorized) : Boolean(target.refreshToken);
+  }
+  if (target.type === 'onedrive' || target.type === 'dropbox') {
     return Boolean(target.refreshToken);
   }
   if (target.type === 'synology') return Boolean(target.did); // 已绑定免 OTP 设备令牌
@@ -127,7 +132,9 @@ function summarize(t: SyncTarget): string {
     case 'gitee':
       return `${t.owner}/${t.repo} @ ${t.branch}`;
     case 'google-drive':
-      return 'Google Drive · 应用数据目录';
+      return t.authMode === 'chrome'
+        ? 'Google Drive（Chrome 账号）· 应用数据目录'
+        : 'Google Drive · 应用数据目录';
     case 'onedrive':
       return 'OneDrive · 应用文件夹';
     case 'dropbox':

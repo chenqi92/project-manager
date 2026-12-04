@@ -190,9 +190,12 @@ API：Gitee v5 `Contents` API（GET/POST/PUT `/repos/{owner}/{repo}/contents/{pa
 
 ---
 
-## 6. Google Drive（OAuth，需自建 client_id）
+## 6. Google Drive（Chrome 一键授权 / 自定义 OAuth）
 
-> ⚠️ **重要**：Google **必须用「Web 应用」客户端类型**（只有它能登记 HTTPS 重定向 URI），且**即便用 PKCE 也强制要 client_secret**（Google 的特例，偏离标准 PKCE）。扩展里 client_secret 对 Google 是**必填**。
+- **Chrome 用户（推荐）**：添加 Google Drive 同步目标时直接选择「**Chrome 一键授权**」并点击「授权」即可，无需申请 `client_id` 或 `client_secret`。该模式走 Chrome 原生 `chrome.identity.getAuthToken()` 与无密钥的 Chrome 扩展类型 OAuth 客户端，密文存于当前 Chrome 登录 Google 账号的 `appDataFolder` 隐藏应用目录。
+- **Edge / Brave / Firefox 或切换独立 Google 账号**：在表单中切到「**自定义 OAuth 凭据**」，按以下步骤自建 OAuth 应用。
+
+> ⚠️ **自定义模式说明**：Google 自定义模式**必须用「Web 应用」客户端类型**（只有它能登记 HTTPS 重定向 URI），且**即便用 PKCE 也强制要 client_secret**（Google 的特例，偏离标准 PKCE）。请仅在你自己使用的客户端表单里填写，不要打包分发。
 
 ### 步骤
 

@@ -349,6 +349,11 @@
   const beforePassword = (el, pw) =>
     !!(el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING);
 
+  const NON_TENANT_FALLBACK_RE =
+    /(lang|locale|language|i18n|country|region|area|phone|mobile|tel|dial|prefix|calling|currency|theme|timezone|语言|国家|地区|区号|时区|币种|主题|简体中文|繁體中文|中文|english|日本語|한국어)/i;
+  const NON_TENANT_VALUE_RE =
+    /^(\+?\d{1,4}|(zh|en|ja|ko|fr|de|es|ru|pt|it)([-_][a-z]{2,4})?|(中国|中国大陆|china|usa?|hong\s*kong|taiwan|japan|korea|singapore)\s*\+?\d{1,4}|简体中文|繁體中文|中文(\s*\(.*\))?|english(\s*\(.*\))?|日本語|한국어|français|deutsch|español)$/i;
+
   const tenantForPassword = (pw) => {
     const scope = pw.form || document;
     const scopes = scope === document ? [scope] : [scope, document];
@@ -375,13 +380,25 @@
       if (current !== scope) break;
     }
 
-    // 有些站点的租户选择器没有 name/label，只能根据登录表单里唯一的已选下拉兜底。
+    // 有些站点的租户选择器没有 name/label，只能根据登录表单里唯一的已选下拉兜底；
+    // 排除常见的语言切换与国家/手机区号下拉，避免把「+86 / 简体中文」误抓成租户触发重复保存。
     const dropdowns = [
       ...Array.from(scope.querySelectorAll('select')),
       ...customSelectControls(scope),
-    ].filter((el, index, all) =>
-      all.indexOf(el) === index && visible(el) && beforePassword(el, pw) && readTenantControl(el),
-    );
+    ].filter((el, index, all) => {
+      if (all.indexOf(el) !== index || !visible(el) || !beforePassword(el, pw)) return false;
+      const val = readTenantControl(el);
+      if (!val) return false;
+      const optLabel = el.tagName === 'SELECT' ? cleanTenantText(el.selectedOptions?.[0]?.textContent) : '';
+      if (
+        NON_TENANT_FALLBACK_RE.test(tenantFieldText(el)) ||
+        NON_TENANT_VALUE_RE.test(val) ||
+        (optLabel && NON_TENANT_VALUE_RE.test(optLabel))
+      ) {
+        return false;
+      }
+      return true;
+    });
     return dropdowns.length === 1 ? readTenantControl(dropdowns[0]) : '';
   };
 
@@ -1891,7 +1908,7 @@
     capturePrompt?.suggestedProjectName || hostOf(capturePrompt?.origin || '');
 
   const defaultCaptureTargetChoice = (prompt = capturePrompt) => {
-    if (!prompt || prompt.kind !== 'new') return '';
+    if (!prompt) return '';
     if (prompt.targetLinkId) return `link:${prompt.targetLinkId}`;
     if (prompt.saveTargets?.[0]) return `link:${prompt.saveTargets[0].linkId}`;
     return NEW_PROJECT_CHOICE;
@@ -2067,6 +2084,7 @@
             </div>
             <div class="lock-actions">
               <button class="primary" data-act="unlock-vault">解锁项目环境管家</button>
+              <button class="secondary mute-site" data-act="mute-site" title="加入静默名单：在此网站不再自动弹出填充和保存提示（扩展弹窗仍可手动操作）">此网站不再提示</button>
               <button class="secondary" data-act="close">稍后</button>
             </div>
           </div>
@@ -2427,14 +2445,20 @@
         return;
       }
       if (act === 'mute-site') {
-        // 后台把当前 origin 加入静默名单并清掉该站点的候选/待处理捕获。
-        await send({ type: 'assist:muteSite' });
+        // 先立即收起浮层并取消进行中的成功检测定时器，避免异步往返期间旧回调把浮层又弹回来。
         dismissed = true;
+        muteMenuOpen = false;
+        successCheckUntil = 0;
+        clearTimeout(successTimer);
         capturePrompt = null;
         lockedPrompt = false;
         lockedCandidate = null;
         targetDropdownOpen = false;
+        if (snapshot) snapshot = { ...snapshot, muted: true, matches: [] };
         clearFlow();
+        destroy();
+        // 后台把当前站点写入持久静默名单并清掉该站点的候选/待处理捕获。
+        await send({ type: 'assist:muteSite' });
         await loadSnapshot();
         destroy();
         return;
@@ -2717,6 +2741,7 @@
   };
 
   const confirmCaptureSuccess = async () => {
+    if (snapshot?.muted) return;
     try {
       const res = await send({
         type: 'capture:successCheck',
@@ -2725,7 +2750,7 @@
         title: document.title || '',
         signals: await successSignals(),
       });
-      if (!res?.pending) return;
+      if (!res?.pending || snapshot?.muted) return;
       if (res.id && `${res.id}:${res.createdAt || 0}` === dismissedPendingKey) return;
       // 同一条提示已在展示：不重置浮层，避免清掉用户正在编辑的内容。
       if (

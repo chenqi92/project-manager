@@ -1,18 +1,21 @@
 import { browser } from 'wxt/browser';
 import {
+  canonicalHost,
   fillCredentialsInPage,
   fillTotpInPage,
   fillUsernameInPage,
   getOrigin,
+  linkMatchesCapture,
   linkMatchesUrl,
   registrableDomain,
+  type CaptureLinkMatchTier,
 } from '@/lib/autofill';
 import { fromB64, toB64 } from '@/lib/crypto';
 import { detectOAuthAuthorize } from '@/lib/federated-oauth';
 import { allLinks, flatten, matchForUrl, search } from '@/lib/search';
 import { buildExport, mergeVaults, parseImport } from '@/lib/import-export';
 import type { Msg, MsgResponse } from '@/lib/messaging';
-import { authorizeDrive } from '@/lib/oauth';
+import { authorizeDrive, authorizeGoogleChrome } from '@/lib/oauth';
 import { vaultBackend } from '@/lib/storage';
 import { siteNameFromTitle } from '@/lib/site-name';
 import { hasSyncRelevantChange, settingsStampFingerprint } from '@/lib/sync-change';
@@ -86,6 +89,7 @@ const AUTO_FILL_TTL_MS = 30 * 60_000;
 // 「该站点不弹提示」，否则静默站点在锁定状态下仍会弹「已锁定」浮层。
 // 注：内容脚本的动态注册本就把链接 origin 明文留在浏览器 profile 里，镜像不额外扩大暴露面。
 const MUTED_MIRROR_KEY = 'assistMutedOrigins';
+const LOCKED_MUTED_KEY = 'assistMutedPendingLocked';
 const SNOOZED_SESSION_KEY = 'assistSnoozedOrigins';
 
 // 全部仅存在于内存（SW 重启后从 session 恢复，浏览器关闭即丢失）。
@@ -379,6 +383,7 @@ async function handle(msg: Msg, sender?: MsgSender): Promise<MsgResponse<unknown
     msg.type === 'ui:openUnlock' ||
     msg.type === 'assist:matches' ||
     msg.type === 'assist:muteSite' ||
+    msg.type === 'assist:snoozeSite' ||
     msg.type === 'assist:fillUsername' ||
     msg.type === 'assist:fill' ||
     msg.type === 'assist:fillTotp';
@@ -490,6 +495,8 @@ async function route(msg: Msg, sender?: MsgSender): Promise<unknown> {
       await vaultBackend.clear();
       await browser.storage.local.remove(SYNC_STATE_KEY);
       await browser.storage.local.remove(MUTED_MIRROR_KEY);
+      await browser.storage.local.remove(LOCKED_MUTED_KEY);
+      await browser.storage.session.remove(SNOOZED_SESSION_KEY).catch(() => {});
       await unregisterAssistScripts();
       await browser.scripting.unregisterContentScripts({ ids: ['json-viewer'] }).catch(() => {});
       return getStatus();
@@ -610,8 +617,11 @@ async function route(msg: Msg, sender?: MsgSender): Promise<unknown> {
       return { targets: await listTargetViews() };
     }
 
-    case 'sync:targetPreflight':
-      return providerFor(msg.target).preflight();
+    case 'sync:targetPreflight': {
+      const existing = cachedData?.settings.syncTargets?.find((t) => t.id === msg.target.id);
+      const effective = existing ? mergeTargetSecrets(existing, msg.target) : msg.target;
+      return providerFor(effective).preflight();
+    }
 
     case 'sync:listDir': {
       // 已保存目标用 id 取出含密钥的存储版本；编辑中的草稿直接用传入 target。
@@ -671,6 +681,10 @@ async function route(msg: Msg, sender?: MsgSender): Promise<unknown> {
       return;
 
     case 'sync:oauthAuthorize':
+      if (msg.driveType === 'google-drive' && msg.authMode === 'chrome') {
+        await authorizeGoogleChrome({ forceRefresh: msg.forceRefresh });
+        return { chromeAuthorized: true };
+      }
       return authorizeDrive(msg.driveType, msg.clientId, msg.clientSecret);
 
     case 'sync:synologyAuthorize': {
@@ -1068,6 +1082,7 @@ async function handleCaptureCandidate(
   const totp = normalizeCapturedTotp(rawTotp);
   if (!dek || !cachedData || (!nextPassword && !authProvider && !totp)) return;
   if (!captureAllowedForOrigin(cachedData, origin)) return;
+  if (await assistSiteSnoozed(origin)) return;
   await ensureLoginCandidatesRestored();
   pruneLoginCandidates();
   loginCandidates[pendingId(origin, tabId)] = {
@@ -1094,7 +1109,7 @@ async function handleCaptureSuccessCheck(
 ): Promise<CapturePromptResponse | null> {
   await ensureRestored();
   if (!dek || !cachedData) return null;
-  if (assistSiteMuted(cachedData, origin)) return null;
+  if (assistSiteMuted(cachedData, origin) || (await assistSiteSnoozed(origin))) return null;
   await ensureLoginCandidatesRestored();
   pruneLoginCandidates();
   const candidate =
@@ -1307,19 +1322,12 @@ async function muteRepromptPending(
   await browser.storage.session.set({ [PENDING_KEY]: pendingCaptures });
 }
 
-/** 从 URL/origin 取 host（含端口）；补协议后解析,失败返回 null。 */
+/** 从 URL/origin 取规范化 host（含非默认端口、小写、去 www.）；失败返回 null。 */
 function hostOfUrl(u: string): string | null {
-  let s = (u || '').trim();
-  if (!s) return null;
-  if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
-  try {
-    return new URL(s).host;
-  } catch {
-    return null;
-  }
+  return canonicalHost(u);
 }
 
-/** 一条链接涉及的所有 host（主网址 + 更多网址）。 */
+/** 一条链接涉及的所有规范化 host（主网址 + 更多网址）。 */
 function linkHostsOf(link: PlatformLink): string[] {
   const out: string[] = [];
   for (const u of [link.url, ...(link.urls ?? [])]) {
@@ -1329,7 +1337,7 @@ function linkHostsOf(link: PlatformLink): string[] {
   return out;
 }
 
-/** 当前所有「关闭了自动提示」的 host：孤儿名单 ∪ autoAssist===false 的链接。用于锁定态镜像。 */
+/** 当前所有「关闭了自动提示」的规范化 host：assistMutedOrigins ∪ autoAssist===false 的链接。用于锁定态镜像。 */
 function mutedHostsFromData(data: VaultData): string[] {
   const out = new Set<string>();
   for (const o of data.settings.assistMutedOrigins ?? []) {
@@ -1342,7 +1350,7 @@ function mutedHostsFromData(data: VaultData): string[] {
   return [...out];
 }
 
-/** 该 origin 是否被静默（自动提示关闭）：命中 autoAssist===false 的链接,或在孤儿名单里。按 host 比对,忽略协议。 */
+/** 该 origin 是否被静默（自动提示关闭）：命中 autoAssist===false 的链接，或在 assistMutedOrigins 里。按规范化 host 比对（忽略协议与 www.）。 */
 function assistSiteMuted(data: VaultData, origin: string): boolean {
   const host = hostOfUrl(origin);
   if (!host) return false;
@@ -1357,21 +1365,28 @@ function migrateAssistMuted(data: VaultData): boolean {
   const origins = data.settings.assistMutedOrigins;
   if (!origins || origins.length === 0) return false;
   const orphans: string[] = [];
+  const seenOrphanHosts = new Set<string>();
   let changed = false;
+  const now = Date.now();
   for (const o of origins) {
     const host = hostOfUrl(o);
     const hits = host
       ? allLinks(data).filter(({ link }) => linkHostsOf(link).includes(host))
       : [];
     if (hits.length > 0) {
-      for (const { link } of hits) {
+      for (const { link, project } of hits) {
         if (link.autoAssist !== false) {
           link.autoAssist = false;
+          link.updatedAt = now;
+          project.updatedAt = Math.max(project.updatedAt, now);
           changed = true;
         }
       }
-    } else {
+    } else if (!host || !seenOrphanHosts.has(host)) {
+      if (host) seenOrphanHosts.add(host);
       orphans.push(o);
+    } else {
+      changed = true;
     }
   }
   if (orphans.length !== origins.length) {
@@ -1381,22 +1396,75 @@ function migrateAssistMuted(data: VaultData): boolean {
   return changed;
 }
 
-/** 本会话「不再自动弹出」名单（storage.session，浏览器关闭即清；不写入 vault 静默名单）。 */
-async function assistSiteSnoozed(origin: string): Promise<boolean> {
+/** 把锁定期间用户点击「此网站不再提示」暂存的站点合并进已解锁保险箱。 */
+async function flushLockedMutedSites(data: VaultData): Promise<boolean> {
   try {
-    const s = await browser.storage.session.get(SNOOZED_SESSION_KEY);
-    return ((s[SNOOZED_SESSION_KEY] as string[] | undefined) ?? []).includes(origin);
+    const s = await browser.storage.local.get(LOCKED_MUTED_KEY);
+    const queued = s[LOCKED_MUTED_KEY] as string[] | undefined;
+    if (!Array.isArray(queued) || queued.length === 0) return false;
+    let changed = false;
+    for (const origin of queued) {
+      if (applyMuteToVaultData(data, origin)) changed = true;
+    }
+    await browser.storage.local.remove(LOCKED_MUTED_KEY);
+    return changed;
   } catch {
     return false;
   }
 }
 
-/** 把某站点加入本会话「不再自动弹出」名单：仅登录横幅不自动弹，保存提示 / 手动填充不受影响。 */
-async function snoozeAssistSite(origin: string): Promise<void> {
+/** 就地把某 origin 写入保险箱的持久静默状态（命中链接则关同站全部链接的 autoAssist；未命中则记入 assistMutedOrigins）。 */
+function applyMuteToVaultData(data: VaultData, origin: string): boolean {
+  const host = hostOfUrl(origin);
+  if (!host) return false;
+  const now = Date.now();
+  const hits = allLinks(data).filter(({ link }) => linkHostsOf(link).includes(host));
+  let changed = false;
+  if (hits.length > 0) {
+    for (const { link, project } of hits) {
+      if (link.autoAssist !== false) {
+        link.autoAssist = false;
+        link.updatedAt = now;
+        project.updatedAt = Math.max(project.updatedAt, now);
+        changed = true;
+      }
+    }
+    // 已挂到链接上时，顺带把 assistMutedOrigins 里的同 host 孤儿清掉避免重复展示。
+    const list = data.settings.assistMutedOrigins ?? [];
+    const filtered = list.filter((o) => hostOfUrl(o) !== host);
+    if (filtered.length !== list.length) {
+      data.settings.assistMutedOrigins = filtered.length ? filtered : undefined;
+      changed = true;
+    }
+    return changed;
+  }
+  const list = data.settings.assistMutedOrigins ?? [];
+  if (!list.some((o) => hostOfUrl(o) === host)) {
+    data.settings.assistMutedOrigins = [...list, origin];
+    changed = true;
+  }
+  return changed;
+}
+
+/** 本会话「不再自动弹出」名单（storage.session，浏览器关闭即清；不写入 vault 静默名单）。 */
+async function assistSiteSnoozed(origin: string): Promise<boolean> {
   try {
+    const host = hostOfUrl(origin);
     const s = await browser.storage.session.get(SNOOZED_SESSION_KEY);
     const list = (s[SNOOZED_SESSION_KEY] as string[] | undefined) ?? [];
-    if (!list.includes(origin)) {
+    return list.some((o) => o === origin || (host !== null && hostOfUrl(o) === host));
+  } catch {
+    return false;
+  }
+}
+
+/** 把某站点加入本会话「不再自动弹出」名单：仅本浏览器会话内生效。 */
+async function snoozeAssistSite(origin: string): Promise<void> {
+  try {
+    const host = hostOfUrl(origin);
+    const s = await browser.storage.session.get(SNOOZED_SESSION_KEY);
+    const list = (s[SNOOZED_SESSION_KEY] as string[] | undefined) ?? [];
+    if (!list.some((o) => o === origin || (host !== null && hostOfUrl(o) === host))) {
       await browser.storage.session.set({ [SNOOZED_SESSION_KEY]: [...list, origin] });
     }
   } catch {
@@ -1411,7 +1479,7 @@ async function assistSiteMutedWhileLocked(origin: string): Promise<boolean> {
     if (!host) return false;
     const s = await browser.storage.local.get(MUTED_MIRROR_KEY);
     const list = s[MUTED_MIRROR_KEY] as string[] | undefined;
-    return Array.isArray(list) && list.includes(host);
+    return Array.isArray(list) && list.some((entry) => entry === host || hostOfUrl(entry) === host);
   } catch {
     return false;
   }
@@ -1427,30 +1495,37 @@ async function syncMutedOriginsMirror(data: VaultData): Promise<void> {
   }
 }
 
-/** 页面浮层点「此网站不再提示」：加入静默名单并清掉该站点的候选与待处理捕获。 */
+/** 页面浮层点「此网站不再提示」：持久加入静默名单（含未收纳的陌生站点，且支持锁定时生效）并清掉同站候选与待处理捕获。 */
 async function muteAssistSite(origin: string): Promise<void> {
-  await requireUnlocked();
+  await ensureRestored();
   const host = hostOfUrl(origin);
-  // 双层：命中链接 → 关该链接的自动提示（持久,可在链接处恢复）；没有链接 → 本会话静默（陌生站,关浏览器恢复）。
-  const hit = host
-    ? allLinks(cachedData!).find(({ link }) => linkHostsOf(link).includes(host))
-    : undefined;
-  if (hit) {
-    if (hit.link.autoAssist !== false) {
-      const data = structuredClone(cachedData!);
-      for (const { link } of allLinks(data)) {
-        if (link.id === hit.link.id) link.autoAssist = false;
+  if (!dek || !cachedData) {
+    // 锁定时也允许立刻静默：写入 storage.local 镜像和待合并队列，下次解锁自动同步进保险箱。
+    if (host) {
+      const s = await browser.storage.local.get([MUTED_MIRROR_KEY, LOCKED_MUTED_KEY]);
+      const mirror = (s[MUTED_MIRROR_KEY] as string[] | undefined) ?? [];
+      if (!mirror.includes(host)) {
+        await browser.storage.local.set({ [MUTED_MIRROR_KEY]: [...mirror, host] });
       }
-      await persistData(data);
-      scheduleAutoSync();
+      const queued = (s[LOCKED_MUTED_KEY] as string[] | undefined) ?? [];
+      if (!queued.some((o) => hostOfUrl(o) === host)) {
+        await browser.storage.local.set({ [LOCKED_MUTED_KEY]: [...queued, origin] });
+      }
     }
-  } else {
-    await snoozeAssistSite(origin);
+    return;
   }
+
+  const data = structuredClone(cachedData);
+  const changed = applyMuteToVaultData(data, origin);
+  if (changed) {
+    await persistData(data);
+    scheduleAutoSync();
+  }
+
   await ensureLoginCandidatesRestored();
   let candidatesChanged = false;
   for (const [key, c] of Object.entries(loginCandidates)) {
-    if (c.origin === origin) {
+    if (c.origin === origin || (host !== null && hostOfUrl(c.origin) === host)) {
       delete loginCandidates[key];
       candidatesChanged = true;
     }
@@ -1458,39 +1533,60 @@ async function muteAssistSite(origin: string): Promise<void> {
   if (candidatesChanged) await saveLoginCandidates();
   await ensurePendingRestored();
   for (const p of Object.values(pendingCaptures)) {
-    if (p.origin === origin) await clearPending(p.id);
+    if (p.origin === origin || (host !== null && hostOfUrl(p.origin) === host)) {
+      await clearPending(p.id);
+    }
   }
 }
 
 function captureAllowedForOrigin(data: VaultData, origin: string): boolean {
   if (assistSiteMuted(data, origin)) return false;
   if (data.settings.webAssistAllSites === true) return true;
-  // 任一工作区存了该 origin 的链接就允许捕获（工作区只用于展示，不隔离捕获）。
+  // 任一工作区存了该站点的链接就允许捕获（支持 www. / http→https 等价识别，工作区只用于展示不隔离捕获）。
+  const url = `${origin}/`;
   for (const proj of allWorkspaceProjects(data))
     for (const env of proj.environments)
       for (const link of env.links)
-        if (linkUrls(link).some((u) => getOrigin(u) === origin)) return true;
+        if (linkMatchesCapture(link, url) !== null) return true;
   return false;
 }
 
-function captureSaveTargets(data: VaultData, pageUrl: string): CaptureSaveTarget[] {
-  const out: CaptureSaveTarget[] = [];
-  // 跨全部工作区列出匹配当前网址的已有链接：其它工作区的同站链接也能被识别/归并，避免重复新建。
+const CAPTURE_TIER_RANK: Record<CaptureLinkMatchTier, number> = {
+  exact: 0,
+  'same-origin': 1,
+  'equivalent-host': 2,
+};
+
+function matchedCaptureLinks(data: VaultData, pageUrl: string) {
+  const hits: Array<{
+    tier: CaptureLinkMatchTier;
+    proj: VaultData['projects'][number];
+    env: VaultData['projects'][number]['environments'][number];
+    link: PlatformLink;
+  }> = [];
   for (const proj of allWorkspaceProjects(data))
     for (const env of proj.environments)
-      for (const link of env.links)
-        if (linkMatchesUrl(link, pageUrl)) {
-          const envKind = link.envKind ?? env.kind;
-          out.push({
-            projectId: proj.id,
-            projectName: proj.name,
-            envId: env.id,
-            envName: envTagName(envKind, link.envName ?? env.name),
-            linkId: link.id,
-            linkName: link.name,
-          });
-        }
-  return out;
+      for (const link of env.links) {
+        const tier = linkMatchesCapture(link, pageUrl);
+        if (tier) hits.push({ tier, proj, env, link });
+      }
+  hits.sort((a, b) => CAPTURE_TIER_RANK[a.tier] - CAPTURE_TIER_RANK[b.tier]);
+  return hits;
+}
+
+function captureSaveTargets(data: VaultData, pageUrl: string): CaptureSaveTarget[] {
+  // 跨全部工作区列出匹配当前网址的已有链接（按精确→同源→等价 host 排序），避免重复新建。
+  return matchedCaptureLinks(data, pageUrl).map(({ proj, env, link }) => {
+    const envKind = link.envKind ?? env.kind;
+    return {
+      projectId: proj.id,
+      projectName: proj.name,
+      envId: env.id,
+      envName: envTagName(envKind, link.envName ?? env.name),
+      linkId: link.id,
+      linkName: link.name,
+    };
+  });
 }
 
 function captureProjectTargets(data: VaultData): NonNullable<CapturePending['projectTargets']> {
@@ -1742,6 +1838,51 @@ function toPendingResponse(saved: CapturePending): CapturePromptResponse {
   };
 }
 
+const PROVIDER_ALIASES: Record<string, string[]> = {
+  google: ['google', '谷歌'],
+  github: ['github'],
+  microsoft: ['microsoft', '微软', 'azure', 'office'],
+  apple: ['apple', '苹果'],
+  gitlab: ['gitlab'],
+  wechat: ['wechat', '微信'],
+  dingtalk: ['dingtalk', '钉钉'],
+  feishu: ['feishu', 'lark', '飞书'],
+  twitter: ['twitter', '推特'],
+  facebook: ['facebook', '脸书'],
+};
+
+function normUser(u?: string): string {
+  return (u ?? '').trim().toLowerCase();
+}
+
+function normTenant(t?: string): string {
+  return (t ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function isMaskedUsername(u: string): boolean {
+  return /\*{2,}|•{2,}/.test(u);
+}
+
+/** 判断邮箱与邮箱前缀是否指同一账号（例如 alice@company.com 与 alice）。 */
+function emailPrefixMatch(a?: string, b?: string): boolean {
+  const ua = normUser(a);
+  const ub = normUser(b);
+  if (!ua || !ub || ua === ub) return false;
+  const la = ua.includes('@') ? ua.split('@')[0]! : ua;
+  const lb = ub.includes('@') ? ub.split('@')[0]! : ub;
+  return Boolean(la) && la === lb && (ua.includes('@') !== ub.includes('@'));
+}
+
+function accountMatchesProvider(
+  acc: { label?: string; username?: string; note?: string },
+  authProvider: string,
+): boolean {
+  const key = authProvider.trim().toLowerCase();
+  const terms = PROVIDER_ALIASES[key] ?? [key];
+  const hay = [acc.label, acc.username, acc.note].filter(Boolean).join(' ').toLowerCase();
+  return terms.some((term) => hay.includes(term));
+}
+
 async function handleCaptureLogin(
   origin: string,
   url: string,
@@ -1762,14 +1903,23 @@ async function handleCaptureLogin(
   const tenant = cleanTenant(rawTenant);
   if (!dek || !cachedData || (!password && !authProvider && !totp)) return null; // 锁定时忽略
   // 静默站点不弹保存/更新提示；popup 手动捕获（allowUnknownOrigin）是用户主动发起，不受限。
-  if (!opts.allowUnknownOrigin && assistSiteMuted(cachedData, origin)) return null;
+  if (
+    !opts.allowUnknownOrigin &&
+    (assistSiteMuted(cachedData, origin) || (await assistSiteSnoozed(origin)))
+  ) {
+    return null;
+  }
 
   // 自动填充抑制：提交的密码与扩展刚在该页面填充的完全一致（用户没改动），
   // 就不弹保存/更新提示——用户名匹配交给页面启发式时常有误差（掩码手机号 / 租户框等），
   // 密码逐字节一致已足够说明「这就是保险箱里那条凭据」。手动捕获（popup 兜底）不受此限制。
   if (!opts.allowUnknownOrigin && password) {
     const auto = await getRecentAutoFill(origin, tabId);
-    if (auto && auto.password === password && (!tenant || (auto.tenant ?? '') === tenant)) {
+    if (
+      auto &&
+      auto.password === password &&
+      (!tenant || normTenant(auto.tenant) === normTenant(tenant))
+    ) {
       await clearPending(undefined, origin, tabId);
       return null;
     }
@@ -1780,51 +1930,65 @@ async function handleCaptureLogin(
   let exactSame = false;
   let matchedKnownLink = false;
   const updateCandidates: CaptureUpdateCandidate[] = [];
+  const matchedLinks = matchedCaptureLinks(cachedData, url);
   const saveTargets = captureSaveTargets(cachedData, url);
   const projectTargets = captureProjectTargets(cachedData);
   const captureWorkspaces = (cachedData.workspaces ?? []).map((w) => ({ id: w.id, name: w.name }));
   const activeWorkspaceId = cachedData.activeWorkspaceId;
   const cleanPageTitle = cleanCaptureTitle(pageTitle);
-  // 跨全部工作区识别已存账号：密码未变静默跳过、变更提示「更新」，避免在别的工作区重复新建。
-  for (const proj of allWorkspaceProjects(cachedData)) {
-    for (const env of proj.environments) {
-      for (const link of env.links) {
-        if (!linkMatchesUrl(link, url)) continue;
-        matchedKnownLink = true;
-        linkName = link.name;
-        for (const acc of link.accounts) {
-          updateCandidates.push({
-            accountId: acc.id,
-            accountLabel: acc.label,
-            username: acc.username,
-            tenant: acc.tenant,
-            linkName: link.name,
-          });
-          // 捕获到的租户与已存的不同才算变化；捕获不到租户（页面没这个字段）不算。
-          const tenantSame = !tenant || (acc.tenant ?? '') === tenant;
-          if (acc.username && username && acc.username.toLowerCase() === username.toLowerCase()) {
-            matchAccountId = acc.id;
-            if (acc.password === password && (!totp || acc.totp === totp) && tenantSame)
-              exactSame = true;
-          } else if (
-            authProvider &&
-            !acc.password &&
-            [acc.label, acc.username]
-              .filter(Boolean)
-              .some((value) => value.toLowerCase().includes(authProvider.toLowerCase()))
-          ) {
-            matchAccountId = acc.id;
-            if ((!totp || acc.totp === totp) && tenantSame) exactSame = true;
-          } else if (!authProvider && password && !acc.username && !username) {
-            // 纯密码登录（页面和已存账号都没有用户名）：按链接归并到无用户名账号，
-            // 否则每次登录都会提示「新建」，密码未变时也无法静默跳过。
-            const same = acc.password === password && (!totp || acc.totp === totp) && tenantSame;
-            if (same || !matchAccountId) matchAccountId = acc.id;
-            if (same) exactSame = true;
-          }
-        }
+  // 跨全部工作区识别已存账号（含 www. / http→https / path-prefix 登录页归并）：
+  // 密码未变静默跳过、变更提示「更新」，避免识别不到已存网站导致重复保存。
+  for (const { link } of matchedLinks) {
+    matchedKnownLink = true;
+    if (!linkName) linkName = link.name;
+    for (const acc of link.accounts) {
+      updateCandidates.push({
+        accountId: acc.id,
+        accountLabel: acc.label,
+        username: acc.username,
+        tenant: acc.tenant,
+        linkName: link.name,
+      });
+      // 捕获到的租户与已存的不同才算变化；捕获不到租户（页面没这个字段）不算。
+      const tenantSame = !tenant || normTenant(acc.tenant) === normTenant(tenant);
+      const totpSame = !totp || acc.totp === totp;
+      if (acc.username && username && normUser(acc.username) === normUser(username)) {
+        if (!matchAccountId || acc.password === password) matchAccountId = acc.id;
+        if (acc.password === password && totpSame && tenantSame) exactSame = true;
+      } else if (
+        !authProvider &&
+        password &&
+        acc.password === password &&
+        totpSame &&
+        tenantSame &&
+        (!username || !acc.username || isMaskedUsername(username) || emailPrefixMatch(acc.username, username))
+      ) {
+        // 同站已有完全相同密码的账号，且本次捕获不到用户名 / 抓到掩码手机号 / 邮箱前缀差异：
+        // 视为已存在且未变化，静默跳过避免重复弹窗。
+        matchAccountId = acc.id;
+        exactSame = true;
+      } else if (authProvider && !acc.password && accountMatchesProvider(acc, authProvider)) {
+        if (!matchAccountId) matchAccountId = acc.id;
+        if (totpSame && tenantSame) exactSame = true;
+      } else if (!authProvider && password && !acc.username && !username) {
+        // 纯密码登录（页面和已存账号都没有用户名）：按链接归并到无用户名账号，
+        // 否则每次登录都会提示「新建」，密码未变时也无法静默跳过。
+        const same = acc.password === password && totpSame && tenantSame;
+        if (same || !matchAccountId) matchAccountId = acc.id;
+        if (same) exactSame = true;
       }
     }
+  }
+  // 单账号站点在两步登录/掩码页改密时（抓不到明文用户名），默认提示更新该唯一账号而非新建重复项。
+  if (
+    !matchAccountId &&
+    !exactSame &&
+    !authProvider &&
+    password &&
+    (!username || isMaskedUsername(username)) &&
+    updateCandidates.length === 1
+  ) {
+    matchAccountId = updateCandidates[0]!.accountId;
   }
   if (!matchedKnownLink && cachedData.settings.webAssistAllSites !== true) {
     if (!opts.allowUnknownOrigin) return null; // 默认不捕获保险箱外的任意授权站点
@@ -1935,26 +2099,26 @@ async function applyCapture(
     let target: PlatformLink | null = null;
     let targetProject: VaultData['projects'][number] | null = null;
     let targetEnv: VaultData['projects'][number]['environments'][number] | null = null;
-    if (edits.targetLinkId || p.targetLinkId) {
+    if (edits.targetLinkId || (!edits.targetProjectId && edits.newProjectName === undefined && p.targetLinkId)) {
       const targetLinkId = edits.targetLinkId || p.targetLinkId;
       for (const proj of allWorkspaceProjects(data))
         for (const env of proj.environments)
           for (const link of env.links)
-            if (link.id === targetLinkId && linkMatchesUrl(link, p.url)) {
+            if (link.id === targetLinkId && linkMatchesCapture(link, p.url) !== null) {
               target = link;
               targetProject = proj;
               targetEnv = env;
             }
       if (!target) throw new Error('找不到要保存到的链接');
     }
-    for (const proj of allWorkspaceProjects(data))
-      for (const env of proj.environments)
-        for (const link of env.links)
-          if (!target && linkMatchesUrl(link, p.url)) {
-            target = link;
-            targetProject = proj;
-            targetEnv = env;
-          }
+    if (!target && !edits.targetProjectId && edits.newProjectName === undefined) {
+      const hit = matchedCaptureLinks(data, p.url)[0];
+      if (hit) {
+        target = hit.link;
+        targetProject = hit.proj;
+        targetEnv = hit.env;
+      }
+    }
 
     if (!target && (edits.targetProjectId || edits.newProjectName !== undefined)) {
       // 保存到用户选中的工作区：非当前激活工作区则指向该工作区的 projects 数组。
@@ -1990,15 +2154,52 @@ async function applyCapture(
 
     if (!target) throw new Error('请选择保存项目或新建项目');
     const now = Date.now();
-    target.accounts.push(
-      newAccount({
-        label: nextLabel,
-        username: nextUsername,
-        password: p.password,
-        tenant: edits.tenant !== undefined ? nextTenant : p.tenant,
-        totp: p.totp,
-      }),
-    );
+    const resolvedTenant = edits.tenant !== undefined ? nextTenant : p.tenant;
+    // 防重复落库：若目标链接下已存在同用户名（同租户）或同第三方登录账号，原地更新而非再 push 一条重复项。
+    const duplicate = target.accounts.find((acc) => {
+      const sameTenant =
+        !resolvedTenant || !acc.tenant || normTenant(acc.tenant) === normTenant(resolvedTenant);
+      if (nextUsername && acc.username && normUser(acc.username) === normUser(nextUsername)) {
+        return sameTenant;
+      }
+      if (!nextUsername && !acc.username && acc.password === p.password) {
+        return sameTenant;
+      }
+      if (p.authProvider && !acc.password && accountMatchesProvider(acc, p.authProvider)) {
+        return sameTenant;
+      }
+      return false;
+    });
+    if (duplicate) {
+      if (nextUsername) duplicate.username = nextUsername;
+      if (nextLabel) duplicate.label = nextLabel;
+      if (p.totp) duplicate.totp = p.totp;
+      if (resolvedTenant !== undefined) duplicate.tenant = resolvedTenant;
+      if (p.password || !p.authProvider) duplicate.password = p.password;
+      duplicate.updatedAt = now;
+    } else {
+      target.accounts.push(
+        newAccount({
+          label: nextLabel,
+          username: nextUsername,
+          password: p.password,
+          tenant: resolvedTenant,
+          totp: p.totp,
+        }),
+      );
+    }
+    // 若是通过 www. 等价域或 http→https 归并进已有同源模式链接，自动把新的 https origin 加入更多网址，
+    // 这样下次访问该地址时网页自动填充也能直接命中。
+    if (
+      (!target.matchMode || target.matchMode === 'origin') &&
+      p.origin.startsWith('https://') &&
+      !linkMatchesUrl(target, p.url)
+    ) {
+      const existingUrls = linkUrls(target);
+      if (!existingUrls.some((u) => getOrigin(u) === p.origin)) {
+        target.urls = [...(target.urls ?? []), p.origin];
+      }
+    }
     target.updatedAt = now;
     if (targetEnv) targetEnv.updatedAt = now;
     if (targetProject) targetProject.updatedAt = now;
@@ -2222,6 +2423,7 @@ async function setUnlocked(d: Uint8Array, data: VaultData): Promise<void> {
   let changed = migrateSyncSettings(data);
   changed = normalizeVaultData(data) || changed;
   changed = migrateAssistMuted(data) || changed;
+  changed = (await flushLockedMutedSites(data)) || changed;
   if (changed) await persistData(data);
   await registerCaptureForData(data);
 }
@@ -2258,9 +2460,11 @@ function lock(): void {
   cachedSettingsFingerprint = null;
   pendingCaptures = {};
   loginCandidates = {};
+  recentAutoFills = {};
   browser.storage.session.remove(SESSION_DEK).catch(() => {});
   browser.storage.session.remove(PENDING_KEY).catch(() => {});
   browser.storage.session.remove(LOGIN_CANDIDATES_KEY).catch(() => {});
+  browser.storage.session.remove(AUTO_FILLS_KEY).catch(() => {});
   browser.action.setBadgeText({ text: '' }).catch(() => {});
   registerCaptureForData(null).catch(() => {});
 }
@@ -2285,6 +2489,7 @@ async function ensureRestored(): Promise<void> {
   applyAutoLock();
   let changed = migrateSyncSettings(cachedData);
   changed = normalizeVaultData(cachedData) || changed;
+  changed = (await flushLockedMutedSites(cachedData)) || changed;
   if (changed) await persistData(cachedData);
 }
 
@@ -2379,6 +2584,12 @@ const SECRET_FIELDS = ['token', 'password', 'refreshToken', 'clientSecret', 'did
 function mergeTargetSecrets(prev: SyncTarget, next: SyncTarget): SyncTarget {
   const merged = { ...next } as unknown as Record<string, unknown>;
   const old = prev as unknown as Record<string, unknown>;
+  // 切到 Chrome 原生授权的 Google Drive 目标不再保留旧的自定义 clientSecret / refreshToken
+  if (next.type === 'google-drive' && next.authMode === 'chrome') {
+    delete merged.clientSecret;
+    delete merged.refreshToken;
+    return merged as unknown as SyncTarget;
+  }
   for (const f of SECRET_FIELDS) {
     if (f in merged && !merged[f] && old[f]) merged[f] = old[f];
   }

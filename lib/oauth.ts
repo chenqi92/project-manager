@@ -1,14 +1,16 @@
 // ---------------------------------------------------------------------------
-// 网盘 OAuth：Authorization Code + PKCE，走 browser.identity.launchWebAuthFlow。
-// client_id 由用户自带（自己在 Google/Microsoft 控制台注册）。
-//  - OneDrive：Azure 注册为「移动和桌面应用程序」公共客户端，PKCE 无需 client_secret。
-//  - Google Drive：必须用「Web 应用」客户端，且即便带 PKCE 也强制要 client_secret，故必传。
-// 只取 refresh_token 长期保存（加密进保险箱），access_token 用时再换、仅存内存。
+// 网盘 OAuth：
+//  - Google Drive（Chrome 默认）：走 chrome.identity.getAuthToken + manifest.oauth2
+//    （Google「Chrome 扩展」客户端无 client_secret，令牌刷新由 Chrome 托管）。
+//  - Google Drive（自定义模式 / 非 Chrome 浏览器）：用户自带「Web 应用」凭据走 launchWebAuthFlow + PKCE。
+//  - OneDrive / Dropbox：公共客户端（PKCE，无需 client_secret），走 browser.identity.launchWebAuthFlow。
 // ---------------------------------------------------------------------------
 import { browser } from 'wxt/browser';
 import { encodeUtf8, randomBytes, toB64 } from './crypto';
 
 export type DriveKind = 'google-drive' | 'onedrive' | 'dropbox';
+
+export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 
 interface Endpoint {
   auth: string;
@@ -21,7 +23,7 @@ const ENDPOINTS: Record<DriveKind, Endpoint> = {
   'google-drive': {
     auth: 'https://accounts.google.com/o/oauth2/v2/auth',
     token: 'https://oauth2.googleapis.com/token',
-    scope: 'https://www.googleapis.com/auth/drive.appdata',
+    scope: GOOGLE_DRIVE_SCOPE,
     extraAuth: { access_type: 'offline', prompt: 'consent' },
   },
   onedrive: {
@@ -40,32 +42,94 @@ const ENDPOINTS: Record<DriveKind, Endpoint> = {
   },
 };
 
-// Google「Web 应用」OAuth 的 client_id / client_secret 不写进源码（公开仓库会被
-// 密钥扫描拦截、且 Google 可能自动吊销）。改为构建时从 .env 注入（WXT 暴露的
-// import.meta.env.WXT_*，见 .env.example）；本地 .env 不入库。留空则回退到用户自带。
-const oauthEnv = import.meta.env as unknown as Record<string, string | undefined>;
-const ENV_GOOGLE_CLIENT_ID = oauthEnv.WXT_GOOGLE_CLIENT_ID ?? '';
-const ENV_GOOGLE_CLIENT_SECRET = oauthEnv.WXT_GOOGLE_CLIENT_SECRET ?? '';
-
 /**
- * 内置默认 client_id：填了的 provider 用户无需自填，留空则回退到用户自带。
- *  - dropbox / onedrive 是公共客户端（PKCE），client_id 非机密，可直接内置。
- *  - google-drive 的 id / secret 走 .env 注入（见上）。
+ * 内置默认 client_id（仅限无 client_secret 的 PKCE 公共客户端）。
+ *  - dropbox / onedrive：公共客户端，client_id 非机密，可直接内置。
+ *  - google-drive：Chrome 走 manifest.oauth2（无 secret），绝不在前端打包任何 client_secret。
  */
 export const BUILTIN_OAUTH_CLIENT_ID: Partial<Record<DriveKind, string>> = {
   dropbox: 'z3ju32x275qszk8',
   onedrive: '2bec0c65-e8d2-4ff0-8ea5-1c5a7c0aa620',
-  ...(ENV_GOOGLE_CLIENT_ID ? { 'google-drive': ENV_GOOGLE_CLIENT_ID } : {}),
 };
 
-/**
- * 内置 client_secret（仅 Google「Web 应用」客户端需要），由 .env 注入。
- * 注意：扩展分发后此值仍可被解包提取，等同公开——这是「零配置」与「机密性」的取舍；
- * 但至少不再把它提交进公开仓库。范围仅 drive.appdata（应用自己的隐藏目录）。
- */
-export const BUILTIN_OAUTH_CLIENT_SECRET: Partial<Record<DriveKind, string>> = {
-  ...(ENV_GOOGLE_CLIENT_SECRET ? { 'google-drive': ENV_GOOGLE_CLIENT_SECRET } : {}),
+type ChromeIdentityApi = {
+  getAuthToken?: (details: { interactive: boolean }) => Promise<string | { token?: string }>;
+  removeCachedAuthToken?: (details: { token: string }) => Promise<void>;
 };
+
+function getChromeIdentity(): ChromeIdentityApi | undefined {
+  return (globalThis as { chrome?: { identity?: ChromeIdentityApi } }).chrome?.identity;
+}
+
+/** 当前运行环境是否具备 Chrome 原生 identity.getAuthToken 且 manifest 已配置 oauth2.client_id。 */
+export function hasChromeGoogleOAuth(): boolean {
+  const idApi = getChromeIdentity();
+  if (!idApi || typeof idApi.getAuthToken !== 'function') return false;
+  try {
+    const manifest = browser.runtime?.getManifest?.() as { oauth2?: { client_id?: string } } | undefined;
+    return Boolean(manifest?.oauth2?.client_id);
+  } catch {
+    return false;
+  }
+}
+
+/** 是否默认推荐走 Chrome 原生授权（排除不支持 getAuthToken 的 Edge / Brave / Firefox / Opera）。 */
+export function prefersChromeGoogleOAuth(): boolean {
+  if (!hasChromeGoogleOAuth()) return false;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  if (/\b(Edg|EdgA|EdgiOS|OPR|Firefox)\//.test(ua)) return false;
+  if (typeof navigator !== 'undefined' && 'brave' in navigator) return false;
+  return true;
+}
+
+/** 通过 Chrome 原生 identity.getAuthToken 获取 Google Drive access_token。 */
+export async function getChromeGoogleToken(interactive: boolean): Promise<string> {
+  const idApi = getChromeIdentity();
+  if (!idApi?.getAuthToken) {
+    throw new Error('当前浏览器不支持 Chrome 一键授权，请切换「自定义 OAuth 凭据」');
+  }
+  const res = await idApi.getAuthToken({ interactive });
+  const token = typeof res === 'string' ? res : res?.token;
+  if (!token) {
+    throw new Error(interactive ? '未获取到 Google 授权令牌' : 'Google 账号尚未在本浏览器授权');
+  }
+  return token;
+}
+
+/** 清除 Chrome 缓存的失效 access_token（遇到 401 或重新授权时调用）。 */
+export async function removeChromeGoogleToken(token: string): Promise<void> {
+  const idApi = getChromeIdentity();
+  if (!idApi?.removeCachedAuthToken || !token) return;
+  await idApi.removeCachedAuthToken({ token });
+}
+
+/** Chrome 原生交互式授权 Google Drive；forceRefresh 时先清旧缓存令牌。 */
+export async function authorizeGoogleChrome(opts?: { forceRefresh?: boolean }): Promise<void> {
+  if (!hasChromeGoogleOAuth()) {
+    throw new Error('当前浏览器不支持 Chrome 一键授权，请切换「自定义 OAuth 凭据」');
+  }
+  if (opts?.forceRefresh) {
+    try {
+      const cached = await getChromeGoogleToken(false);
+      await removeChromeGoogleToken(cached);
+    } catch {
+      /* 无缓存令牌可直接忽略 */
+    }
+  }
+  try {
+    await getChromeGoogleToken(true);
+  } catch (e) {
+    const m = e instanceof Error ? e.message : String(e);
+    if (/not supported|custom uri|not available|canceled|cancelled/i.test(m)) {
+      throw new Error(
+        /canceled|cancelled/i.test(m)
+          ? '授权已取消'
+          : `当前浏览器不支持 Chrome 一键授权（${m}），请切换「自定义 OAuth 凭据」`,
+      );
+    }
+    throw new Error(m || 'Google 授权失败');
+  }
+}
 
 function base64url(bytes: Uint8Array): string {
   return toB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -159,6 +223,9 @@ export async function refreshAccessToken(
   });
   const j = (await r.json()) as OAuthErr & { access_token?: string; expires_in?: number };
   if (!r.ok || !j.access_token) {
+    if (j.error === 'invalid_client' || j.error === 'unauthorized_client' || j.error === 'invalid_grant') {
+      throw new Error('OAuth 凭据或授权已失效，请编辑该同步目标并重新授权');
+    }
     throw new Error(j.error_description || j.error || '刷新令牌失败，请重新授权');
   }
   return { accessToken: j.access_token, expiresInMs: (j.expires_in ?? 3600) * 1000 };

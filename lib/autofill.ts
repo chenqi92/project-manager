@@ -38,6 +38,36 @@ function parseHttpUrl(url: string): URL | null {
   }
 }
 
+const BARE_HOST_URL_RE =
+  /^(localhost|(\d{1,3}\.){3}\d{1,3}|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(:\d+)?(\/.*|\?.*|#.*)?$/i;
+
+const PRIVATE_OR_LOCAL_HOST_RE =
+  /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?(\/|\?|#|$)/i;
+
+/**
+ * 规范化用户手填的链接地址：已带协议的保持原样；缺协议的裸域名/IP 自动补全
+ * http://（localhost/内网 IP）或 https://（其它域名），避免手填裸域名永远匹配不到网站。
+ */
+export function normalizeLinkUrl(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (!s || /^[a-z][a-z0-9+.-]*:/i.test(s) || /\s/.test(s)) return s;
+  if (!BARE_HOST_URL_RE.test(s)) return s;
+  return (PRIVATE_OR_LOCAL_HOST_RE.test(s) ? 'http://' : 'https://') + s;
+}
+
+/**
+ * 提取规范化主机（含非默认端口、小写、去掉前导 www.）：
+ * 仅用于「静默名单比对」和「登录捕获识别已存站点/防重复保存」，不用于自动填充安全校验。
+ */
+export function canonicalHost(url: string): string | null {
+  const u = parseHttpUrl(normalizeLinkUrl(url));
+  if (!u) return null;
+  const rawHost = u.hostname.toLowerCase().replace(/\.$/, '');
+  const stripped =
+    rawHost.startsWith('www.') && rawHost.slice(4).includes('.') ? rawHost.slice(4) : rawHost;
+  return u.port ? `${stripped}:${u.port}` : stripped;
+}
+
 function pathPrefixMatches(prefix: string, current: string): boolean {
   const cleanPrefix = normalizePrefix(prefix || '/');
   const cleanCurrent = normalizePrefix(current || '/');
@@ -76,6 +106,36 @@ export function linkMatchesUrl(
     .map((u) => u.trim())
     .filter(Boolean)
     .find((url) => linkUrlMatches(url, pageUrl, mode)) ?? null;
+}
+
+export type CaptureLinkMatchTier = 'exact' | 'same-origin' | 'equivalent-host';
+
+/**
+ * 登录捕获专用的「已存网站识别」：
+ *  1. exact：完全满足链接匹配模式（含 path-prefix / exact-url）
+ *  2. same-origin：同 origin（解决 path-prefix/exact-url 链接在 /login 登录被当成新站重复存）
+ *  3. equivalent-host：同规范化 host（解决 www. 与裸域、http→https、手填缺协议 URL 导致重复存）
+ * 绝不跨任意子域（如 a.example.com 与 b.example.com 不匹配）。
+ */
+export function linkMatchesCapture(
+  link: Pick<PlatformLink, 'url' | 'urls' | 'matchMode'>,
+  pageUrl: string,
+): CaptureLinkMatchTier | null {
+  if (linkMatchesUrl(link, pageUrl)) return 'exact';
+  const page = parseHttpUrl(pageUrl);
+  if (!page) return null;
+  const pageCanon = canonicalHost(pageUrl);
+  const urls = [link.url, ...(link.urls ?? [])].map((u) => u.trim()).filter(Boolean);
+  for (const raw of urls) {
+    const entry = parseHttpUrl(normalizeLinkUrl(raw));
+    if (entry && entry.origin === page.origin) return 'same-origin';
+  }
+  if (pageCanon) {
+    for (const raw of urls) {
+      if (canonicalHost(raw) === pageCanon) return 'equivalent-host';
+    }
+  }
+  return null;
 }
 
 export interface FillResult {

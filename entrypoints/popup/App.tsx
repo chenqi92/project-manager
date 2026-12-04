@@ -21,6 +21,7 @@ import { TotpBadge } from '@/components/TotpBadge';
 import { Button, Input, cx } from '@/components/ui';
 import { useVault } from '@/hooks/useVault';
 import {
+  canonicalHost,
   fillCredentialsInPage,
   getOrigin,
   isSameSite,
@@ -163,45 +164,41 @@ export default function App() {
   const pageOrigin = tab?.url ? getOrigin(tab.url) : null;
   // 只有 http(s) 网页能注入内容脚本读取输入；chrome:// / chrome-extension:// / file:// 等一律不行。
   const canCapture = !!pageOrigin;
-  // 网页助手静默（双层）：命中已收纳链接 → 关该链接的 autoAssist；陌生站 → 孤儿 origin 名单。按 host 比对，忽略协议。
-  const hostOf = (u: string): string | null => {
-    try {
-      return new URL(/^https?:\/\//i.test(u) ? u : 'https://' + u).host;
-    } catch {
-      return null;
-    }
-  };
-  const pageHost = pageOrigin ? hostOf(pageOrigin) : null;
-  const mutedLink = useMemo(() => {
-    if (!data || !pageHost) return null;
-    return (
-      allVaultLinks(data).find(({ link }) =>
-        [link.url, ...(link.urls ?? [])].some((u) => hostOf(u) === pageHost),
-      )?.link ?? null
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  // 网页助手静默（双层）：命中已收纳链接 → 关全部同站链接的 autoAssist；陌生站 → assistMutedOrigins。按规范化 host 比对（忽略协议与 www.）。
+  const pageHost = pageOrigin ? canonicalHost(pageOrigin) : null;
+  const mutedLinks = useMemo(() => {
+    if (!data || !pageHost) return [];
+    return allVaultLinks(data)
+      .filter(({ link }) => [link.url, ...(link.urls ?? [])].some((u) => canonicalHost(u) === pageHost))
+      .map(({ link }) => link);
   }, [data, pageHost]);
-  const siteMuted = mutedLink
-    ? mutedLink.autoAssist === false
-    : !!pageHost && (data?.settings.assistMutedOrigins ?? []).some((o) => hostOf(o) === pageHost);
+  const siteMuted =
+    mutedLinks.some((l) => l.autoAssist === false) ||
+    (!!pageHost && (data?.settings.assistMutedOrigins ?? []).some((o) => canonicalHost(o) === pageHost));
 
   async function toggleSiteMute() {
-    if (!data || !pageOrigin) return;
+    if (!data || !pageOrigin || !pageHost) return;
     try {
+      const now = Date.now();
       await vault.save(
         produce(data, (d) => {
-          if (mutedLink) {
-            for (const { link } of allVaultLinks(d)) {
-              if (link.id === mutedLink.id) {
+          const hitIds = new Set(mutedLinks.map((l) => l.id));
+          if (hitIds.size > 0) {
+            for (const { link, project } of allVaultLinks(d)) {
+              if (hitIds.has(link.id)) {
                 if (siteMuted) delete link.autoAssist;
                 else link.autoAssist = false;
+                link.updatedAt = now;
+                project.updatedAt = Math.max(project.updatedAt, now);
               }
             }
-          } else {
-            const list = d.settings.assistMutedOrigins ?? [];
-            d.settings.assistMutedOrigins = siteMuted
-              ? list.filter((o) => hostOf(o) !== pageHost)
-              : [...list, pageOrigin];
+          }
+          const list = d.settings.assistMutedOrigins ?? [];
+          if (siteMuted) {
+            const next = list.filter((o) => canonicalHost(o) !== pageHost);
+            d.settings.assistMutedOrigins = next.length ? next : undefined;
+          } else if (hitIds.size === 0 && !list.some((o) => canonicalHost(o) === pageHost)) {
+            d.settings.assistMutedOrigins = [...list, pageOrigin];
           }
         }),
       );

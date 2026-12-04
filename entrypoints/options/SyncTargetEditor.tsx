@@ -4,7 +4,11 @@ import { Loader2 } from 'lucide-react';
 import { Banner, Button, Input, Label, Modal, Select } from '@/components/ui';
 import { useDialog } from '@/components/Dialog';
 import { api } from '@/lib/messaging';
-import { BUILTIN_OAUTH_CLIENT_ID, BUILTIN_OAUTH_CLIENT_SECRET } from '@/lib/oauth';
+import {
+  BUILTIN_OAUTH_CLIENT_ID,
+  hasChromeGoogleOAuth,
+  prefersChromeGoogleOAuth,
+} from '@/lib/oauth';
 import { originsFor } from '@/lib/sync-providers';
 import type { SyncTarget, SyncTargetType, SyncTargetView } from '@/lib/types';
 import { DirectoryPicker } from './DirectoryPicker';
@@ -33,13 +37,19 @@ function defaultDraft(type: SyncTargetType): SyncTarget {
     case 'gitee':
       return { ...base, type, owner: '', repo: '', branch: 'main', filePath: 'vault.enc', token: '' };
     case 'google-drive':
+      return {
+        ...base,
+        type,
+        authMode: prefersChromeGoogleOAuth() ? 'chrome' : 'custom',
+        clientId: '',
+        fileName: 'vault.enc',
+      };
     case 'onedrive':
     case 'dropbox':
       return {
         ...base,
         type,
         clientId: BUILTIN_OAUTH_CLIENT_ID[type] ?? '',
-        clientSecret: BUILTIN_OAUTH_CLIENT_SECRET[type],
         fileName: 'vault.enc',
       };
     case 'synology':
@@ -81,10 +91,43 @@ export function SyncTargetEditor({
     draft.type === 'google-drive' || draft.type === 'onedrive' || draft.type === 'dropbox';
   const isGoogle = draft.type === 'google-drive';
   const isSynology = draft.type === 'synology';
+  const chromeGoogleSupported = isGoogle && hasChromeGoogleOAuth();
+  const googleAuthMode: 'chrome' | 'custom' =
+    isGoogle && draft.type === 'google-drive' && draft.authMode === 'chrome' ? 'chrome' : 'custom';
+  const isGoogleChrome = isGoogle && googleAuthMode === 'chrome';
   const builtinId = BUILTIN_OAUTH_CLIENT_ID[draft.type as 'google-drive' | 'onedrive' | 'dropbox'];
-  const builtinSecret =
-    BUILTIN_OAUTH_CLIENT_SECRET[draft.type as 'google-drive' | 'onedrive' | 'dropbox'];
   const redirectUri = browser.identity?.getRedirectURL?.() ?? '';
+
+  function switchGoogleMode(mode: 'chrome' | 'custom') {
+    if (!isGoogle || mode === googleAuthMode) return;
+    setMsg(null);
+    const sameAsInitial =
+      editing &&
+      initial?.type === 'google-drive' &&
+      (initial.authMode === 'chrome' ? 'chrome' : 'custom') === mode;
+    setAuthorized(sameAsInitial ? Boolean(initialAuthorized) : false);
+    setDraft((prev) => {
+      if (prev.type !== 'google-drive') return prev;
+      if (mode === 'chrome') {
+        return {
+          ...prev,
+          authMode: 'chrome',
+          clientId: '',
+          clientSecret: undefined,
+          refreshToken: undefined,
+          chromeAuthorized: sameAsInitial ? prev.chromeAuthorized : false,
+        };
+      }
+      return {
+        ...prev,
+        authMode: 'custom',
+        chromeAuthorized: undefined,
+        clientId: sameAsInitial && initial?.type === 'google-drive' ? initial.clientId : '',
+        clientSecret: '',
+        refreshToken: undefined,
+      };
+    });
+  }
 
   async function requestOrigins(): Promise<boolean> {
     const granted = await browser.permissions.request({ origins: originsFor(draft) });
@@ -94,20 +137,28 @@ export function SyncTargetEditor({
 
   async function authorize() {
     setMsg(null);
-    if (!t.clientId) return setMsg({ tone: 'error', text: '请先填写 client_id' });
-    // Google 的「Web 应用」客户端即便用 PKCE 也强制要 client_secret。
-    if (isGoogle && !t.clientSecret) {
-      return setMsg({ tone: 'error', text: 'Google 需要 client_secret，请先填写' });
+    if (!isGoogleChrome) {
+      if (!t.clientId) return setMsg({ tone: 'error', text: '请先填写 client_id' });
+      // Google 自定义「Web 应用」客户端即便用 PKCE 也强制要 client_secret。
+      if (isGoogle && !t.clientSecret) {
+        return setMsg({ tone: 'error', text: 'Google 自定义模式需要 client_secret，请先填写' });
+      }
     }
     setBusy('auth');
     try {
       if (!(await requestOrigins())) return;
-      const { refreshToken } = await api.syncOAuthAuthorize(
+      const res = await api.syncOAuthAuthorize(
         draft.type as 'google-drive' | 'onedrive' | 'dropbox',
-        String(t.clientId),
-        t.clientSecret ? String(t.clientSecret) : undefined,
+        isGoogleChrome ? '' : String(t.clientId),
+        !isGoogleChrome && t.clientSecret ? String(t.clientSecret) : undefined,
+        isGoogle ? googleAuthMode : undefined,
+        isGoogleChrome && authorized,
       );
-      set('refreshToken', refreshToken);
+      if (isGoogleChrome) {
+        set('chromeAuthorized', Boolean(res.chromeAuthorized));
+      } else if (res.refreshToken) {
+        set('refreshToken', res.refreshToken);
+      }
       setAuthorized(true);
       setMsg({ tone: 'info', text: '授权成功' });
     } catch (e) {
@@ -160,8 +211,13 @@ export function SyncTargetEditor({
     if (isSynology && !authorized) {
       return setMsg({ tone: 'error', text: '请先点「连接并绑定」验证账户（2FA 账户需输入 OTP）' });
     }
-    if (isGoogle && !t.clientSecret) {
-      return setMsg({ tone: 'error', text: 'Google 需要填写 client_secret' });
+    const editingSameCustomGoogle =
+      editing &&
+      initial?.type === 'google-drive' &&
+      initial.authMode !== 'chrome' &&
+      googleAuthMode === 'custom';
+    if (isGoogle && !isGoogleChrome && !t.clientSecret && !editingSameCustomGoogle) {
+      return setMsg({ tone: 'error', text: 'Google 自定义模式需要填写 client_secret' });
     }
     setBusy('save');
     try {
@@ -302,16 +358,45 @@ export function SyncTargetEditor({
 
         {isOAuth && (
           <>
-            {!builtinId && (
+            {chromeGoogleSupported && (
+              <div>
+                <Label>授权方式</Label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => switchGoogleMode('chrome')}
+                    className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                      isGoogleChrome
+                        ? 'border-brand-500 bg-brand-50 font-semibold text-brand-700'
+                        : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    Chrome 一键授权
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchGoogleMode('custom')}
+                    className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                      !isGoogleChrome
+                        ? 'border-brand-500 bg-brand-50 font-semibold text-brand-700'
+                        : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    自定义 OAuth 凭据
+                  </button>
+                </div>
+              </div>
+            )}
+            {!isGoogleChrome && !builtinId && (
               <div>
                 <Label>重定向 URI（复制到 Google / Azure 控制台登记，须一字不差含尾斜杠）</Label>
                 <Input readOnly value={redirectUri} onFocus={(e) => e.target.select()} className="font-mono text-xs" />
               </div>
             )}
-            {!builtinId && (
+            {!isGoogleChrome && !builtinId && (
               <Field label="client_id（在控制台自建 OAuth 应用获得）" v={t.clientId} on={(x) => set('clientId', x)} />
             )}
-            {isGoogle && !builtinSecret && (
+            {isGoogle && !isGoogleChrome && (
               <Secret label="client_secret（Google「Web 应用」客户端创建时获得，必填）" v={t.clientSecret} on={(x) => set('clientSecret', x)} editing={editing} />
             )}
             <Field label="文件名" v={t.fileName} on={(x) => set('fileName', x)} placeholder="vault.enc" />
@@ -319,14 +404,20 @@ export function SyncTargetEditor({
               {busy === 'auth' && <Loader2 size={14} className="animate-spin" />}
               {authorized ? '重新授权' : '授权'}
             </Button>
-            {!builtinId && (
+            {isGoogleChrome ? (
               <p className="text-xs text-gray-500">
-                {isGoogle
-                  ? 'Google 需选「Web 应用」客户端类型、重定向 URI 填上方地址，并填 client_secret。授权后只保存可刷新令牌，密文存于 Drive 应用数据隐藏目录。'
-                  : draft.type === 'dropbox'
-                    ? 'Dropbox 在 App Console 建「Scoped app · App folder」，Permissions 勾选 files.content.read / files.content.write，OAuth2 Redirect URI 填上方地址；无需 secret（PKCE）。密文存于该应用专属文件夹。'
-                    : 'OneDrive 在 Azure 注册时重定向 URI 要加在「移动和桌面应用程序」平台下（勿选 SPA），无需 client_secret。授权后密文存于 OneDrive 应用专属文件夹。'}
+                使用当前 Chrome 登录的 Google 账号授权，密文存于 Drive 应用数据隐藏目录（Edge / Brave / Firefox 或需切换账号时请用「自定义 OAuth 凭据」）。
               </p>
+            ) : (
+              !builtinId && (
+                <p className="text-xs text-gray-500">
+                  {isGoogle
+                    ? 'Google 需选「Web 应用」客户端类型、重定向 URI 填上方地址，并填 client_secret。授权后只保存可刷新令牌，密文存于 Drive 应用数据隐藏目录。'
+                    : draft.type === 'dropbox'
+                      ? 'Dropbox 在 App Console 建「Scoped app · App folder」，Permissions 勾选 files.content.read / files.content.write，OAuth2 Redirect URI 填上方地址；无需 secret（PKCE）。密文存于该应用专属文件夹。'
+                      : 'OneDrive 在 Azure 注册时重定向 URI 要加在「移动和桌面应用程序」平台下（勿选 SPA），无需 client_secret。授权后密文存于 OneDrive 应用专属文件夹。'}
+                </p>
+              )
             )}
           </>
         )}

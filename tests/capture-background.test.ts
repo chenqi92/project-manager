@@ -482,3 +482,201 @@ describe('登录捕获：第三方授权完成时机', () => {
     expect(openerRestored?.id).toBe(popupCompleted?.id);
   });
 });
+
+describe('按站点静默：陌生站、锁定态与 www. 互认', () => {
+  it('未收纳的陌生站点点「此网站不再提示」后持久静默，不再重复弹保存或锁定提示', async () => {
+    await setupVault();
+    // 开启全站捕获，模拟陌生网站
+    const data = await sendMsg<Record<string, any>>({ type: 'vault:get' });
+    data.settings.webAssistAllSites = true;
+    await sendMsg({ type: 'vault:save', data });
+
+    const strangerOrigin = 'https://stranger.example.org';
+    const strangerLogin = `${strangerOrigin}/login`;
+    const strangerHome = `${strangerOrigin}/home`;
+
+    await sendMsg(
+      {
+        type: 'capture:candidate',
+        origin: strangerOrigin,
+        url: strangerLogin,
+        title: '陌生站登录',
+        username: 'bob',
+        password: 'pw-stranger',
+      },
+      senderFor(strangerLogin, 11),
+    );
+    now += 2_000;
+    const prompt = await successCheckInTab(strangerHome, 11);
+    expect(prompt?.pending).toBe(true);
+
+    // 点「此网站不再提示」
+    await sendMsg({ type: 'assist:muteSite' }, senderFor(strangerHome, 11));
+
+    // 已持久化到 assistMutedOrigins 与 storage.local 镜像
+    const after = await sendMsg<{ settings: { assistMutedOrigins?: string[] } }>({ type: 'vault:get' });
+    expect(after.settings.assistMutedOrigins).toContain(strangerOrigin);
+    expect(localStore.get('assistMutedOrigins')).toContain('stranger.example.org');
+
+    // 即使清空 sessionStorage（模拟重启浏览器），再次在同站或 www. 变体登录也绝不再提示
+    sessionStore.delete('assistSnoozedOrigins');
+    now += 30_000;
+    const wwwLogin = 'https://www.stranger.example.org/login';
+    const wwwHome = 'https://www.stranger.example.org/home';
+    await sendMsg(
+      {
+        type: 'capture:candidate',
+        origin: 'https://www.stranger.example.org',
+        url: wwwLogin,
+        title: '陌生站登录',
+        username: 'bob',
+        password: 'pw-stranger-2',
+      },
+      senderFor(wwwLogin, 12),
+    );
+    now += 2_000;
+    expect(await successCheckInTab(wwwHome, 12)).toBeNull();
+
+    // 锁定时同样返回 muted: true
+    await sendMsg({ type: 'vault:lock' });
+    const lockedSnap = await sendMsg<{ locked: boolean; muted?: boolean }>(
+      { type: 'assist:matches', url: wwwHome },
+      senderFor(wwwHome, 12),
+    );
+    expect(lockedSnap.locked).toBe(true);
+    expect(lockedSnap.muted).toBe(true);
+  });
+
+  it('锁定状态下点「此网站不再提示」立即生效，解锁后自动合并进保险箱', async () => {
+    await setupVault();
+    await sendMsg({ type: 'vault:lock' });
+
+    const site = 'https://locked-mute.example.net';
+    await sendMsg({ type: 'assist:muteSite' }, senderFor(`${site}/login`, 13));
+
+    const snapLocked = await sendMsg<{ locked: boolean; muted?: boolean }>(
+      { type: 'assist:matches', url: `${site}/login` },
+      senderFor(`${site}/login`, 13),
+    );
+    expect(snapLocked.muted).toBe(true);
+
+    await sendMsg({ type: 'vault:unlock', password: 'master-pass-1' });
+    const data = await sendMsg<{ settings: { assistMutedOrigins?: string[] } }>({ type: 'vault:get' });
+    expect(data.settings.assistMutedOrigins).toContain(site);
+  });
+});
+
+describe('登录捕获：已存网站识别与防重复保存', () => {
+  it('www. 与裸域等价识别：同密码静默跳过，改密提示更新而不重复新建', async () => {
+    await setupVault({ username: 'admin', password: 'pw-same' });
+    // 把链接改为裸域 https://example.com/
+    const data = await sendMsg<Record<string, any>>({ type: 'vault:get' });
+    data.settings.webAssistAllSites = true;
+    data.projects[0].environments[0].links[0].url = 'https://example.com/';
+    await sendMsg({ type: 'vault:save', data });
+
+    // 在 www.example.com 用同账号密码登录 -> 静默跳过
+    const wwwLogin = 'https://www.example.com/login';
+    const wwwHome = 'https://www.example.com/dashboard';
+    await sendMsg(
+      {
+        type: 'capture:candidate',
+        origin: 'https://www.example.com',
+        url: wwwLogin,
+        title: '登录',
+        username: 'admin',
+        password: 'pw-same',
+      },
+      senderFor(wwwLogin, 21),
+    );
+    now += 2_000;
+    expect(await successCheckInTab(wwwHome, 21)).toBeNull();
+
+    // 在 www.example.com 改密码 -> 提示 update 而非 new
+    now += 30_000;
+    await sendMsg(
+      {
+        type: 'capture:candidate',
+        origin: 'https://www.example.com',
+        url: wwwLogin,
+        title: '登录',
+        username: 'admin',
+        password: 'pw-updated',
+      },
+      senderFor(wwwLogin, 21),
+    );
+    now += 2_000;
+    const upd = await successCheckInTab(wwwHome, 21);
+    expect(upd?.pending).toBe(true);
+    expect(upd?.kind).toBe('update');
+    expect(upd?.accountId).toBeTruthy();
+  });
+
+  it('path-prefix 链接在独立 /login 路径登录仍能识别已有账号，不重复新建', async () => {
+    await setupVault({ username: 'alice', password: 'pw-path' });
+    const data = await sendMsg<Record<string, any>>({ type: 'vault:get' });
+    data.projects[0].environments[0].links[0].url = `${ORIGIN}/admin`;
+    data.projects[0].environments[0].links[0].matchMode = 'path-prefix';
+    await sendMsg({ type: 'vault:save', data });
+
+    await candidate('pw-path', 'alice');
+    now += 2_000;
+    expect(await successCheck(HOME_URL)).toBeNull();
+  });
+
+  it('两步登录抓不到用户名或抓到掩码手机号，但密码与已存一致时静默跳过', async () => {
+    await setupVault({ username: '13800138000', password: 'pw-secret' });
+
+    // 抓到空用户名
+    await candidate('pw-secret', '');
+    now += 2_000;
+    expect(await successCheck(HOME_URL)).toBeNull();
+
+    // 抓到掩码手机号
+    now += 30_000;
+    await candidate('pw-secret', '138****8000');
+    now += 2_000;
+    expect(await successCheck(HOME_URL)).toBeNull();
+
+    // 单账号站点改密且抓不到用户名 -> 提示更新而非新建重复项
+    now += 30_000;
+    await candidate('pw-secret-new', '');
+    now += 2_000;
+    const upd = await successCheck(HOME_URL);
+    expect(upd?.pending).toBe(true);
+    expect(upd?.kind).toBe('update');
+  });
+
+  it('capture:save 遇到同用户名重复提交时原地更新而不创建重复账号', async () => {
+    await setupVault({ username: 'admin', password: 'pw-old' });
+
+    await candidate('pw-new', 'temp-user');
+    now += 2_000;
+    const res = await successCheck(HOME_URL);
+    expect(res?.pending).toBe(true);
+    expect(res?.kind).toBe('new');
+
+    // 用户在浮层里把用户名改成了已有的 admin 再点保存 -> 原地更新，不新增第二条 admin
+    await sendMsg(
+      { type: 'capture:save', id: res!.id, username: 'ADMIN' },
+      pageSender(HOME_URL),
+    );
+    const accounts = await vaultAccounts();
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0]!.password).toBe('pw-new');
+  });
+
+  it('锁定时清除 session 中的 recentAutoFills 明文缓存', async () => {
+    await setupVault({ username: 'admin', password: 'pw-autofill' });
+    sessionStore.set('recentAutoFills', {
+      'tab:5:https://app.example.com': {
+        origin: ORIGIN,
+        username: 'admin',
+        password: 'pw-autofill',
+        at: now,
+      },
+    });
+    await sendMsg({ type: 'vault:lock' });
+    expect(sessionStore.has('recentAutoFills')).toBe(false);
+  });
+});

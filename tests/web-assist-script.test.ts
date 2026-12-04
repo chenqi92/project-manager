@@ -113,6 +113,34 @@ describe('web-assist.js login credential capture', () => {
     expect(candidate?.tenant).toBe('acme');
   });
 
+  it('does not misclassify language or country-code dropdowns before password as tenant', async () => {
+    document.body.innerHTML = `
+      <form>
+        <select name="country_code">
+          <option value="+86" selected>中国 +86</option>
+        </select>
+        <input type="text" name="username" value="13800138000" />
+        <input type="password" name="password" value="pw-123456" />
+      </form>`;
+
+    await submitAndFlush();
+    expect(latestCaptureCandidate()?.tenant).toBeUndefined();
+
+    now += 2_000;
+    messages = [];
+    document.body.innerHTML = `
+      <form>
+        <select>
+          <option value="zh-CN" selected>简体中文</option>
+        </select>
+        <input type="text" name="username" value="admin" />
+        <input type="password" name="password" value="pw-123456" />
+      </form>`;
+
+    await submitAndFlush();
+    expect(latestCaptureCandidate()?.tenant).toBeUndefined();
+  });
+
   it('captures tenantName from native and custom dropdown controls', async () => {
     document.body.innerHTML = `
       <form>

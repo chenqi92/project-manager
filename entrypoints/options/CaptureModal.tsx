@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Banner, Button, Input, Label, Modal, Select } from '@/components/ui';
+import { normalizeLinkUrl } from '@/lib/autofill';
 import { siteNameFromTitle } from '@/lib/site-name';
 import type { EnvKind, VaultData } from '@/lib/types';
 import {
@@ -97,11 +98,12 @@ export function CaptureModal({
           env = newEnvironment({ name: envTagName(envKind, newEnvName), kind: envKind });
           proj.environments.push(env);
         }
+        const now = Date.now();
         const link = newLink({
           name: linkName.trim() || defaultLinkName('', url),
           envKind: env.kind,
           envName: envTagName(env.kind, env.name),
-          url: url.trim(),
+          url: normalizeLinkUrl(url),
         });
         if (withAccount && (username.trim() || label.trim() || password || totp.trim())) {
           link.accounts.push(
@@ -115,6 +117,8 @@ export function CaptureModal({
           );
         }
         env.links.push(link);
+        env.updatedAt = now;
+        proj.updatedAt = Math.max(proj.updatedAt, now);
       });
       await onSave(next);
     } catch (e) {

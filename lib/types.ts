@@ -208,13 +208,21 @@ export interface GitTarget extends SyncTargetCommon {
   token: string;
 }
 
-/** Google Drive / OneDrive / Dropbox：OAuth(PKCE)，client_id 由用户自带（或内置默认） */
+/** Google Drive / OneDrive / Dropbox：OAuth；Google 支持 Chrome 原生 getAuthToken（无 secret）或用户自填 */
 export interface OAuthDriveTarget extends SyncTargetCommon {
   type: 'google-drive' | 'onedrive' | 'dropbox';
+  /**
+   * Google Drive 授权方式：
+   *  - 'chrome'：Chrome 原生 identity.getAuthToken（manifest.oauth2，无 client_secret / refreshToken）
+   *  - 'custom'（缺省兼容旧配置）：用户自带 OAuth 客户端（launchWebAuthFlow + PKCE）
+   */
+  authMode?: 'chrome' | 'custom';
+  /** Chrome 原生授权模式是否已完成过授权 */
+  chromeAuthorized?: boolean;
   clientId: string;
-  /** Google：必填（Web 应用客户端即便用 PKCE 也强制要 client_secret）；OneDrive：留空（公共客户端） */
+  /** Google 自定义模式必填（Web 应用客户端即便用 PKCE 也强制要 client_secret）；Chrome 模式与 OneDrive/Dropbox 留空 */
   clientSecret?: string;
-  /** 授权后获得，用于离线刷新 access token */
+  /** 自定义模式授权后获得，用于离线刷新 access token */
   refreshToken?: string;
   /** Google Drive 文件 id（首次创建后缓存） */
   fileId?: string;
