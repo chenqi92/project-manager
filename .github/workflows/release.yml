@@ -19,10 +19,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
-      CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
-      CHROME_CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
-      CHROME_REFRESH_TOKEN: ${{ secrets.CHROME_REFRESH_TOKEN }}
+      EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
+      PUBLISHER_ID: ${{ secrets.CHROME_PUBLISHER_ID }}
+      CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
+      CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
+      REFRESH_TOKEN: ${{ secrets.CHROME_REFRESH_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -39,17 +40,17 @@ jobs:
           fi
 
       - uses: actions/setup-node@v4
-        if: steps.meta.outputs.exists == 'false'
+        if: steps.meta.outputs.exists == 'false' || github.event_name == 'workflow_dispatch'
         with:
           node-version: 22
           cache: npm
 
       - name: Install
-        if: steps.meta.outputs.exists == 'false'
+        if: steps.meta.outputs.exists == 'false' || github.event_name == 'workflow_dispatch'
         run: npm ci
 
       - name: Build packages
-        if: steps.meta.outputs.exists == 'false'
+        if: steps.meta.outputs.exists == 'false' || github.event_name == 'workflow_dispatch'
         run: |
           set -e
           VERSION=${{ steps.meta.outputs.version }}
@@ -80,14 +81,14 @@ jobs:
             --title "v$VERSION" --notes-file notes.md
 
       - name: Publish to Chrome Web Store
-        if: steps.meta.outputs.exists == 'false' && env.CHROME_EXTENSION_ID != ''
+        if: >-
+          (steps.meta.outputs.exists == 'false' || github.event_name == 'workflow_dispatch') &&
+          env.EXTENSION_ID != '' &&
+          env.PUBLISHER_ID != '' &&
+          env.CLIENT_ID != '' &&
+          env.CLIENT_SECRET != '' &&
+          env.REFRESH_TOKEN != ''
         run: |
           set -e
           VERSION=${{ steps.meta.outputs.version }}
-          npx --yes chrome-webstore-upload-cli@3 upload \
-            --source "envmanager-$VERSION-store.zip" \
-            --extension-id "$CHROME_EXTENSION_ID" \
-            --client-id "$CHROME_CLIENT_ID" \
-            --client-secret "$CHROME_CLIENT_SECRET" \
-            --refresh-token "$CHROME_REFRESH_TOKEN" \
-            --auto-publish
+          npx --yes chrome-webstore-upload-cli@4 --source "envmanager-$VERSION-store.zip"
