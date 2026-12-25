@@ -69,10 +69,26 @@ export function mergeVaultData(
   const mergeWorkspace = (a: Workspace, b: Workspace): Workspace => {
     const base = newer(a, b);
     const dashboard = mergeDashboard(a, b);
+    const apiCollections = mergeList(
+      a.apiCollections ?? [],
+      b.apiCollections ?? [],
+      tomb,
+      newer,
+    );
+    const apiEnvironments = mergeList(
+      a.apiEnvironments ?? [],
+      b.apiEnvironments ?? [],
+      tomb,
+      newer,
+    );
+    const apiGlobalVariables = base.apiGlobalVariables ?? a.apiGlobalVariables ?? b.apiGlobalVariables;
     return {
       ...base,
       dashboard,
       projects: mergeList(a.projects, b.projects, tomb, mergeProject),
+      ...(apiCollections.length > 0 ? { apiCollections } : { apiCollections: undefined }),
+      ...(apiEnvironments.length > 0 ? { apiEnvironments } : { apiEnvironments: undefined }),
+      ...(apiGlobalVariables ? { apiGlobalVariables } : {}),
     };
   };
 
@@ -123,6 +139,19 @@ function mergeSettings(local: VaultSettings, remote: VaultSettings): VaultSettin
   // 胜方从未配置（undefined）时从败方保留；字段存在（含清空后的对象）不回填，删除能收敛。
   const merged = { ...winner };
   if (merged.cnb === undefined && loser.cnb !== undefined) merged.cnb = loser.cnb;
+  if (merged.translate === undefined && loser.translate !== undefined) {
+    merged.translate = loser.translate;
+  } else if (merged.translate !== undefined && loser.translate?.providers !== undefined) {
+    // 多台设备各自配置了不同 AI 服务商（如设备 A 配了 DeepSeek，设备 B 配了 Claude/OpenAI）时，
+    // 顶层激活渠道与开关以较新的胜方为准，但按 providerId 合并两侧已配置的渠道密钥字典，互不冲掉。
+    merged.translate = {
+      ...merged.translate,
+      providers: {
+        ...loser.translate.providers,
+        ...(merged.translate.providers ?? {}),
+      },
+    };
+  }
   if (merged.syncTargets === undefined && loser.syncTargets !== undefined) {
     merged.syncTargets = loser.syncTargets;
   }

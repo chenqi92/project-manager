@@ -89,6 +89,10 @@ export default defineConfig({
         suggested_key: { default: 'Alt+Shift+F' },
         description: '填充当前页',
       },
+      'toggle-translate': {
+        suggested_key: { default: 'Alt+Shift+T' },
+        description: '沉浸式翻译当前页',
+      },
     },
     // 去掉发往微软令牌端点的 Origin 头（见上方 declarativeNetRequestWithHostAccess 注释）。
     declarative_net_request: {

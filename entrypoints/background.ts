@@ -31,6 +31,11 @@ import {
   toTargetView,
 } from '@/lib/sync-providers';
 import { synologyLogin } from '@/lib/sync-providers/synology';
+import {
+  toTranslatePublicPrefs,
+  translateTexts,
+  type TranslatePublicPrefs,
+} from '@/lib/translate-providers';
 import { VAULT_LOCKED_MSG } from '@/lib/types';
 import type {
   AssistEntry,
@@ -90,7 +95,9 @@ const AUTO_FILL_TTL_MS = 30 * 60_000;
 // 注：内容脚本的动态注册本就把链接 origin 明文留在浏览器 profile 里，镜像不额外扩大暴露面。
 const MUTED_MIRROR_KEY = 'assistMutedOrigins';
 const LOCKED_MUTED_KEY = 'assistMutedPendingLocked';
+const KNOWN_HOSTS_MIRROR_KEY = 'assistKnownHosts';
 const SNOOZED_SESSION_KEY = 'assistSnoozedOrigins';
+const TRANSLATE_PREFS_MIRROR_KEY = 'translatePublicPrefs';
 
 // 全部仅存在于内存（SW 重启后从 session 恢复，浏览器关闭即丢失）。
 let dek: Uint8Array | null = null;
@@ -143,12 +150,27 @@ export default defineBackground(() => {
     });
   });
 
-  // 右键菜单：在任意页面/链接上保存到保险箱。
+  // 右键菜单：在任意页面/链接上保存到保险箱，或触发沉浸式网页/划词翻译。
   browser.runtime.onInstalled.addListener((details) => {
     browser.contextMenus.create({
       id: 'save-to-vault',
       title: '保存到项目环境管家',
       contexts: ['page', 'link'],
+    });
+    browser.contextMenus.create({
+      id: 'translate-page-bilingual',
+      title: '沉浸式双语翻译当前页',
+      contexts: ['page'],
+    });
+    browser.contextMenus.create({
+      id: 'translate-page-replace',
+      title: '沉浸式替换原文翻译当前页',
+      contexts: ['page'],
+    });
+    browser.contextMenus.create({
+      id: 'translate-selection',
+      title: '翻译选中文本',
+      contexts: ['selection'],
     });
     if (details.reason === 'install') {
       browser.tabs
@@ -157,6 +179,18 @@ export default defineBackground(() => {
     }
   });
   browser.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === 'translate-page-bilingual') {
+      void triggerTabTranslate(tab?.id, 'bilingual');
+      return;
+    }
+    if (info.menuItemId === 'translate-page-replace') {
+      void triggerTabTranslate(tab?.id, 'replace');
+      return;
+    }
+    if (info.menuItemId === 'translate-selection') {
+      void triggerTabTranslate(tab?.id, 'selection', info.selectionText);
+      return;
+    }
     const url = info.linkUrl || info.pageUrl || tab?.url || '';
     const title = tab?.title || '';
     const target =
@@ -215,6 +249,7 @@ export default defineBackground(() => {
   browser.commands.onCommand.addListener(async (command) => {
     if (command === 'lock-vault') lock();
     else if (command === 'fill-current') await fillActiveTab();
+    else if (command === 'toggle-translate') await triggerTabTranslate(undefined, 'toggle');
   });
 
   browser.runtime.onMessage.addListener((msg: Msg | { type?: string }, sender) => {
@@ -380,13 +415,17 @@ async function handle(msg: Msg, sender?: MsgSender): Promise<MsgResponse<unknown
     msg.type === 'capture:editSave' ||
     msg.type === 'capture:dismiss' ||
     msg.type === 'capture:muteReprompt' ||
+    msg.type === 'capture:cancelCandidate' ||
     msg.type === 'ui:openUnlock' ||
     msg.type === 'assist:matches' ||
     msg.type === 'assist:muteSite' ||
     msg.type === 'assist:snoozeSite' ||
     msg.type === 'assist:fillUsername' ||
     msg.type === 'assist:fill' ||
-    msg.type === 'assist:fillTotp';
+    msg.type === 'assist:fillTotp' ||
+    msg.type === 'translate:prefs' ||
+    msg.type === 'translate:batch' ||
+    msg.type === 'translate:muteOrigin';
   if ((senderUrl.startsWith('http://') || senderUrl.startsWith('https://')) && !pageMessage) {
     return { ok: false, error: '来源不可信' };
   }
@@ -496,9 +535,13 @@ async function route(msg: Msg, sender?: MsgSender): Promise<unknown> {
       await browser.storage.local.remove(SYNC_STATE_KEY);
       await browser.storage.local.remove(MUTED_MIRROR_KEY);
       await browser.storage.local.remove(LOCKED_MUTED_KEY);
+      await browser.storage.local.remove(KNOWN_HOSTS_MIRROR_KEY);
+      await browser.storage.local.remove(TRANSLATE_PREFS_MIRROR_KEY);
       await browser.storage.session.remove(SNOOZED_SESSION_KEY).catch(() => {});
       await unregisterAssistScripts();
-      await browser.scripting.unregisterContentScripts({ ids: ['json-viewer'] }).catch(() => {});
+      await browser.scripting
+        .unregisterContentScripts({ ids: ['json-viewer', 'immersive-translate'] })
+        .catch(() => {});
       return getStatus();
 
     case 'activity':
@@ -864,6 +907,58 @@ async function route(msg: Msg, sender?: MsgSender): Promise<unknown> {
     case 'capture:muteReprompt':
       await muteRepromptPending(msg.id, senderOrigin(sender), sender?.tab?.id);
       return;
+    case 'capture:cancelCandidate': {
+      const trusted = senderOrigin(sender);
+      if (!trusted) return;
+      await cancelLoginCandidate(trusted, sender?.tab?.id);
+      return;
+    }
+    case 'translate:prefs':
+      return getTranslatePublicPrefs();
+    case 'translate:batch': {
+      await ensureRestored();
+      const texts = Array.isArray(msg.texts) ? msg.texts.slice(0, 40) : [];
+      if (texts.length === 0) return { translations: [], provider: 'google-free' };
+      const settings = cachedData?.settings.translate ?? (await readMirroredTranslateSettings());
+      return translateTexts(
+        {
+          texts,
+          sourceLang: msg.sourceLang,
+          targetLang: msg.targetLang,
+          vaultLocked: !dek || !cachedData,
+        },
+        settings,
+      );
+    }
+    case 'translate:muteOrigin': {
+      const trusted = senderOrigin(sender);
+      if (!trusted) return;
+      await muteTranslateOrigin(trusted, msg.muted !== false);
+      return;
+    }
+    case 'translate:test': {
+      await ensureRestored();
+      const started = Date.now();
+      const res = await translateTexts(
+        {
+          texts: [msg.text || ' Immersive translation makes reading effortless.'],
+          targetLang: msg.targetLang || cachedData?.settings.translate?.targetLang || 'zh-CN',
+          overrideProvider: msg.provider,
+          overrideCredential: msg.credential,
+          vaultLocked: !dek || !cachedData,
+        },
+        cachedData?.settings.translate,
+      );
+      return {
+        translation: res.translations[0] ?? '',
+        provider: res.provider,
+        timeMs: Math.max(1, Date.now() - started),
+      };
+    }
+    case 'translate:tabCmd': {
+      await triggerTabTranslate(msg.tabId, msg.action);
+      return { ok: true };
+    }
   }
 }
 
@@ -914,9 +1009,20 @@ async function assistMatches(sender?: MsgSender, reportedUrl?: string): Promise<
   const enabled =
     cachedData?.settings.webAssist !== false || cachedData?.settings.webAssistAllSites === true;
   if (!dek || !cachedData) {
-    // 锁定时读不到 vault 设置，用 storage.local 镜像判断静默，避免静默站点仍弹「已锁定」浮层。
+    // 锁定时读不到 vault 设置，用 storage.local 镜像判断静默与是否已收录站点，
+    // 避免静默站点或从未收录的陌生网站在锁定状态下乱弹「已锁定」提示。
     const muted = origin ? await assistSiteMutedWhileLocked(origin) : false;
-    return { locked: true, enabled: false, muted, origin, autoSubmit: false, theme: 'system', matches: [] };
+    const hasSavedSite = origin && !muted ? await assistSiteKnownWhileLocked(origin) : false;
+    return {
+      locked: true,
+      enabled: false,
+      hasSavedSite,
+      muted,
+      origin,
+      autoSubmit: false,
+      theme: 'system',
+      matches: [],
+    };
   }
   const muted = origin ? assistSiteMuted(cachedData, origin) : false;
   // 本会话「不再自动弹出」：不进静默名单，仅本次浏览器会话内不自动弹登录横幅（保存提示 / 手动填充不受影响）。
@@ -1011,15 +1117,18 @@ async function refreshCaptureRegistration(): Promise<void> {
 async function registerCaptureForData(data: VaultData | null): Promise<void> {
   try {
     if (!data) return;
-    // 静默名单镜像与脚本注册同步刷新：解锁 / 保存 / 采纳同步数据都会走到这里。
+    // 静默名单与已收录站点镜像与脚本注册同步刷新：解锁 / 保存 / 采纳同步数据都会走到这里。
     await syncMutedOriginsMirror(data);
+    await syncKnownHostsMirror(data);
+    await syncTranslatePrefsMirror(data);
     // 注册要覆盖全部工作区的链接 origin，否则其它工作区的站点上内容脚本根本不跑，顶栏无从弹出。
     const activeData = allWorkspacesData(data);
     await unregisterAssistScripts();
     const perms = await browser.permissions.getAll();
     const granted = perms.origins ?? [];
-    // JSON 自动格式化独立于登录捕获：按设置 + 全站权限单独注册，早退时不受下面 origin 为空影响。
+    // JSON 自动格式化与沉浸式翻译独立于登录捕获：按设置 + 全站权限单独注册，早退时不受下面 origin 为空影响。
     await registerJsonViewer(data, granted);
+    await registerImmersiveTranslate(data, granted);
     const knownOrigins = captureMatchPatterns(activeData).filter((pattern) =>
       hasOriginPermission(pattern, granted),
     );
@@ -1495,6 +1604,60 @@ async function syncMutedOriginsMirror(data: VaultData): Promise<void> {
   }
 }
 
+function knownHostsFromData(data: VaultData): string[] {
+  const out = new Set<string>();
+  for (const proj of allWorkspaceProjects(data)) {
+    for (const env of proj.environments) {
+      for (const link of env.links) {
+        if (link.accounts.length === 0) continue;
+        for (const h of linkHostsOf(link)) out.add(h);
+      }
+    }
+  }
+  return [...out];
+}
+
+async function syncKnownHostsMirror(data: VaultData): Promise<void> {
+  try {
+    const list = knownHostsFromData(data);
+    if (list.length > 0) await browser.storage.local.set({ [KNOWN_HOSTS_MIRROR_KEY]: list });
+    else await browser.storage.local.remove(KNOWN_HOSTS_MIRROR_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function assistSiteKnownWhileLocked(origin: string): Promise<boolean> {
+  try {
+    const host = hostOfUrl(origin);
+    if (!host) return false;
+    const s = await browser.storage.local.get(KNOWN_HOSTS_MIRROR_KEY);
+    const list = s[KNOWN_HOSTS_MIRROR_KEY] as string[] | undefined;
+    return Array.isArray(list) && list.includes(host);
+  } catch {
+    return false;
+  }
+}
+
+async function cancelLoginCandidate(origin: string, tabId?: number): Promise<void> {
+  await ensureLoginCandidatesRestored();
+  const exactKey = pendingId(origin, tabId);
+  let changed = false;
+  if (loginCandidates[exactKey]) {
+    delete loginCandidates[exactKey];
+    changed = true;
+  }
+  if (tabId !== undefined) {
+    for (const [k, c] of Object.entries(loginCandidates)) {
+      if (c.origin === origin && c.tabId === tabId) {
+        delete loginCandidates[k];
+        changed = true;
+      }
+    }
+  }
+  if (changed) await saveLoginCandidates();
+}
+
 /** 页面浮层点「此网站不再提示」：持久加入静默名单（含未收纳的陌生站点，且支持锁定时生效）并清掉同站候选与待处理捕获。 */
 async function muteAssistSite(origin: string): Promise<void> {
   await ensureRestored();
@@ -1688,6 +1851,121 @@ async function registerJsonViewer(data: VaultData, granted: string[]): Promise<v
   }
 }
 
+async function syncTranslatePrefsMirror(data: VaultData): Promise<void> {
+  const prefs = toTranslatePublicPrefs(data.settings.translate);
+  await browser.storage.local.set({ [TRANSLATE_PREFS_MIRROR_KEY]: prefs });
+}
+
+async function getTranslatePublicPrefs(): Promise<TranslatePublicPrefs> {
+  await ensureRestored();
+  if (cachedData) return toTranslatePublicPrefs(cachedData.settings.translate);
+  const stored = await browser.storage.local.get(TRANSLATE_PREFS_MIRROR_KEY);
+  const mirrored = stored[TRANSLATE_PREFS_MIRROR_KEY] as TranslatePublicPrefs | undefined;
+  return mirrored ?? toTranslatePublicPrefs(undefined);
+}
+
+async function readMirroredTranslateSettings() {
+  const p = await getTranslatePublicPrefs();
+  return {
+    enabled: p.enabled,
+    provider: p.provider,
+    displayMode: p.displayMode,
+    bilingualStyle: p.bilingualStyle,
+    targetLang: p.targetLang,
+    nativeLang: p.nativeLang,
+    foreignLang: p.foreignLang,
+    inputTrigger: p.inputTrigger,
+    floatingBall: p.floatingBall,
+    selectionTranslate: p.selectionTranslate,
+    fallbackFreeWhenLocked: p.fallbackFreeWhenLocked,
+    mutedOrigins: p.mutedOrigins,
+  };
+}
+
+async function muteTranslateOrigin(origin: string, muted: boolean): Promise<void> {
+  await ensureRestored();
+  if (cachedData && dek) {
+    const next = structuredClone(cachedData);
+    const tr = next.settings.translate ?? (next.settings.translate = {});
+    const set = new Set(tr.mutedOrigins ?? []);
+    if (muted) set.add(origin);
+    else set.delete(origin);
+    tr.mutedOrigins = [...set];
+    await persistData(next);
+    return;
+  }
+  const prefs = await getTranslatePublicPrefs();
+  const set = new Set(prefs.mutedOrigins ?? []);
+  if (muted) set.add(origin);
+  else set.delete(origin);
+  await browser.storage.local.set({
+    [TRANSLATE_PREFS_MIRROR_KEY]: { ...prefs, mutedOrigins: [...set] },
+  });
+}
+
+async function registerImmersiveTranslate(data: VaultData, granted: string[]): Promise<void> {
+  try {
+    if (typeof browser.scripting.getRegisteredContentScripts !== 'function') return;
+    const origins: string[] = [];
+    if (data.settings.translate?.enabled === true) {
+      if (hasOriginPermission('https://*/*', granted)) origins.push('https://*/*');
+      if (hasOriginPermission('http://*/*', granted)) origins.push('http://*/*');
+    }
+    const existing = await browser.scripting
+      .getRegisteredContentScripts({ ids: ['immersive-translate'] })
+      .catch(() => []);
+    const isRegistered = existing.some((s) => s.id === 'immersive-translate');
+    if (origins.length === 0) {
+      if (isRegistered) {
+        await browser.scripting
+          .unregisterContentScripts({ ids: ['immersive-translate'] })
+          .catch(() => {});
+      }
+      return;
+    }
+    type CsDef = Parameters<typeof browser.scripting.registerContentScripts>[0][number];
+    const def: CsDef = {
+      id: 'immersive-translate',
+      js: ['immersive-translate.js'],
+      matches: origins,
+      runAt: 'document_idle',
+    };
+    if (isRegistered) await browser.scripting.updateContentScripts([def]);
+    else await browser.scripting.registerContentScripts([def]);
+  } catch (e) {
+    console.warn('registerImmersiveTranslate failed:', e);
+  }
+}
+
+async function triggerTabTranslate(
+  explicitTabId: number | undefined,
+  action: 'toggle' | 'bilingual' | 'replace' | 'restore' | 'selection',
+  selectionText?: string,
+): Promise<void> {
+  let tabId = explicitTabId;
+  if (tabId === undefined) {
+    const [active] = await browser.tabs.query({ active: true, currentWindow: true });
+    tabId = active?.id;
+  }
+  if (tabId === undefined) return;
+
+  // 若目标页面尚未注入沉浸式翻译脚本，利用 activeTab / 已授予的 host 权限按需注入
+  await browser.scripting
+    .executeScript({
+      target: { tabId },
+      files: ['/immersive-translate.js'],
+    })
+    .catch(() => {});
+
+  await browser.tabs
+    .sendMessage(tabId, {
+      type: 'pem:translate-cmd',
+      action,
+      text: selectionText,
+    })
+    .catch(() => {});
+}
+
 function captureLinkName(p: CapturePending): string {
   return p.linkName || captureLinkNameFrom(p.origin, p.url, p.pageTitle);
 }
@@ -1718,6 +1996,7 @@ function loginSuccessLooksLikely(
   if (age < 450) return false;
   if (age > LOGIN_CANDIDATE_TTL_MS) return false;
   if (signals.visiblePasswordFields > 0 || signals.filledPasswordFields > 0) return false;
+  if (signals.hasLoginError && !signals.successHint) return false;
   if (normalizeCapturedTotp(signals.totp) && age >= 450) return true;
 
   const leftSubmitPage = normalizeCaptureUrl(candidate.url) !== normalizeCaptureUrl(currentUrl);
@@ -2426,6 +2705,45 @@ async function setUnlocked(d: Uint8Array, data: VaultData): Promise<void> {
   changed = (await flushLockedMutedSites(data)) || changed;
   if (changed) await persistData(data);
   await registerCaptureForData(data);
+  void wakeOpenAssistTabs(data);
+}
+
+/** 解锁后立即唤醒已打开且已获授权的匹配标签页，使当前已停留的登录页无需刷新即可弹出填充建议。 */
+async function wakeOpenAssistTabs(data: VaultData): Promise<void> {
+  try {
+    const assistEnabled =
+      data.settings.webAssist !== false || data.settings.webAssistAllSites === true;
+    if (!assistEnabled) return;
+    const perms = await browser.permissions.getAll();
+    const granted = perms.origins ?? [];
+    const knownOrigins = new Set<string>();
+    for (const proj of allWorkspaceProjects(data)) {
+      for (const env of proj.environments) {
+        for (const link of env.links) {
+          for (const u of linkUrls(link)) {
+            const o = getOrigin(u);
+            if (o) knownOrigins.add(o);
+          }
+        }
+      }
+    }
+    const tabs = await browser.tabs.query({});
+    for (const t of tabs) {
+      if (t.id === undefined || !t.url) continue;
+      const origin = getOrigin(t.url);
+      if (!origin) continue;
+      if (!data.settings.webAssistAllSites && !knownOrigins.has(origin)) continue;
+      if (!hasOriginPermission(`${origin}/*`, granted)) continue;
+      browser.scripting
+        .executeScript({
+          target: { tabId: t.id },
+          files: ['/web-assist.js'],
+        })
+        .catch(() => {});
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 /** 重新加密并持久化数据；更新内存缓存。 */

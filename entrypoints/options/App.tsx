@@ -13,7 +13,9 @@ import {
   FileText,
   FolderPlus,
   GitBranch,
+  Globe,
   GripVertical,
+  Languages,
   Layers,
   LayoutDashboard,
   Link as LinkIcon,
@@ -34,6 +36,7 @@ import {
   UserPlus,
   Users,
   Wrench,
+  Zap,
 } from 'lucide-react';
 import { LockScreen } from '@/components/LockScreen';
 import { TotpBadge } from '@/components/TotpBadge';
@@ -92,6 +95,11 @@ import { Settings } from './Settings';
 import { SidePanel } from './SidePanel';
 import { SyncPage } from './SyncPage';
 import { ToolsModal } from './ToolsModal';
+import { ApiWorkbench } from './ApiWorkbench';
+import { TranslatePage } from './TranslatePage';
+import { getProviderMeta } from '@/lib/translate-providers';
+import { countCollectionRequests } from '@/lib/api-types';
+import type { ImportSourceMode, ImportTargetMode } from './ApiImportModal';
 import { FeatureOnboardingModal } from './BackupGuard';
 
 type Editing =
@@ -114,6 +122,8 @@ const PAGE_TITLES = {
   io: '导入导出',
   tools: '工具',
   cnb: '代码仓库',
+  api: '接口调试',
+  translate: '沉浸式翻译',
 } as const;
 
 function hostOf(origin: string): string {
@@ -171,12 +181,45 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showHome, setShowHome] = useState(true);
   const [editing, setEditing] = useState<Editing>(null);
-  const [page, setPage] = useState<'settings' | 'sync' | 'audit' | 'io' | 'tools' | 'cnb' | null>(
-    null,
-  );
-  const openPage = (p: 'settings' | 'sync' | 'audit' | 'io' | 'tools' | 'cnb') => {
+  const [page, setPage] = useState<
+    'settings' | 'sync' | 'audit' | 'io' | 'tools' | 'cnb' | 'api' | 'translate' | null
+  >(() => {
+    const p = new URLSearchParams(location.search);
+    if (p.get('page') === 'translate') return 'translate';
+    return p.get('page') === 'api' || p.get('swaggerUrl') ? 'api' : null;
+  });
+  const [apiFocusProjectId, setApiFocusProjectId] = useState<string | null>(null);
+  const [apiInitialImport, setApiInitialImport] = useState<{
+    source?: ImportSourceMode;
+    target?: ImportTargetMode;
+    swaggerUrl?: string;
+    projectId?: string;
+  } | null>(() => {
+    const p = new URLSearchParams(location.search);
+    const sw = p.get('swaggerUrl');
+    return sw ? { source: 'url', target: 'new-project', swaggerUrl: sw } : null;
+  });
+  const openPage = (
+    p: 'settings' | 'sync' | 'audit' | 'io' | 'tools' | 'cnb' | 'api' | 'translate',
+  ) => {
     setQuery('');
     setPage(p);
+  };
+  const openSwaggerBuilder = (opts?: {
+    source?: ImportSourceMode;
+    target?: ImportTargetMode;
+    swaggerUrl?: string;
+    projectId?: string;
+  }) => {
+    setQuery('');
+    if (opts?.projectId) setApiFocusProjectId(opts.projectId);
+    setApiInitialImport({
+      source: opts?.source ?? 'url',
+      target: opts?.target ?? (opts?.projectId ? 'existing-project' : 'new-project'),
+      swaggerUrl: opts?.swaggerUrl,
+      projectId: opts?.projectId,
+    });
+    setPage('api');
   };
   // 侧栏宽度 / 收起态（每设备本地保存，不随保险箱同步）。
   const [navW, setNavW] = useState(232);
@@ -757,9 +800,14 @@ export default function App() {
           }
         : undefined;
   const newProjectBtn = (
-    <Button onClick={() => setEditing({ kind: 'project' })}>
-      <Plus size={16} /> 新建项目
-    </Button>
+    <>
+      <Button variant="outline" onClick={() => openSwaggerBuilder()}>
+        <Globe size={15} /> Swagger 建项
+      </Button>
+      <Button onClick={() => setEditing({ kind: 'project' })}>
+        <Plus size={16} /> 新建项目
+      </Button>
+    </>
   );
   const viewRight =
     page || searchResults ? undefined : showHome ? (
@@ -917,11 +965,55 @@ export default function App() {
           <LayoutDashboard size={16} /> <span className="flex-1">首页</span>
         </button>
 
-        <div className="flex items-center px-2.5 pb-1.5 pt-3.5">
+        <button
+          onClick={() => {
+            setApiFocusProjectId(null);
+            openPage('api');
+          }}
+          className={cx(
+            'mt-0.5 flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left text-[13px] font-medium',
+            page === 'api' && !searchResults
+              ? 'bg-pribg text-prid'
+              : 'text-gray-700 hover:bg-gray-100',
+          )}
+        >
+          <Zap size={16} />
+          <span className="flex-1">接口调试</span>
+          {(activeData?.apiCollections?.length ?? 0) > 0 && (
+            <span className="rounded-full bg-gray-100 px-1.5 py-px text-[10px] font-bold text-gray-500">
+              {activeData!.apiCollections!.reduce((n, c) => n + countCollectionRequests(c.items), 0)}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => openPage('translate')}
+          className={cx(
+            'mt-0.5 flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left text-[13px] font-medium',
+            page === 'translate' && !searchResults
+              ? 'bg-pribg font-semibold text-prid'
+              : 'text-gray-700 hover:bg-gray-100',
+          )}
+        >
+          <Languages size={16} />
+          <span className="flex-1">沉浸式翻译</span>
+          <span className="rounded-full bg-gray-100 px-1.5 py-px text-[10px] font-bold text-gray-500">
+            {getProviderMeta(data.settings.translate?.provider).shortName}
+          </span>
+        </button>
+
+        <div className="flex items-center gap-1 px-2.5 pb-1.5 pt-3.5">
           <span className="text-[11px] font-bold text-gray-400">
             项目 <span className="font-medium">({projects.length})</span>
           </span>
           <div className="flex-1" />
+          <button
+            onClick={() => openSwaggerBuilder()}
+            title="输入 Swagger 链接直接新建项目并导入接口"
+            className="flex items-center gap-1 px-1 text-[11px] font-semibold text-gray-500 hover:text-brand-600"
+          >
+            <Globe size={12} /> Swagger
+          </button>
           <button
             onClick={() => setEditing({ kind: 'project' })}
             className="flex items-center gap-1 px-1 text-[11.5px] font-semibold text-brand-600 hover:text-brand-700"
@@ -1047,6 +1139,7 @@ export default function App() {
                   onOpenSync={() => setPage('sync')}
                   onOpenIO={() => setPage('io')}
                   onOpenCnb={() => setPage('cnb')}
+                  onOpenTranslate={() => setPage('translate')}
                   onGoHome={() => {
                     setPage(null);
                     setSelectedId(null);
@@ -1109,6 +1202,26 @@ export default function App() {
                 />
               )}
               {page === 'cnb' && <CnbPage data={data} onSave={vault.save} onCopy={copy} />}
+              {page === 'translate' && <TranslatePage data={data} onSave={vault.save} />}
+              {page === 'api' && (
+                <ApiWorkbench
+                  data={activeData ?? data}
+                  onUpdate={update}
+                  onCopy={copy}
+                  onFlash={flash}
+                  networkEnabled={data.settings.weatherEnabled === true}
+                  onEnableNetwork={() => update((d) => void (d.settings.weatherEnabled = true))}
+                  focusProjectId={apiFocusProjectId}
+                  initialImportModal={apiInitialImport}
+                  onClearInitialImport={() => {
+                    setApiInitialImport(null);
+                    if (location.search.includes('swaggerUrl')) {
+                      history.replaceState(null, '', location.pathname);
+                    }
+                  }}
+                  onSelectProject={(pid) => setSelectedId(pid)}
+                />
+              )}
             </div>
         ) : searchResults ? (
           <div className="flex min-h-0 flex-1 flex-col">
@@ -1201,6 +1314,16 @@ export default function App() {
             onCopy={copy}
             onOpenLogin={openLogin}
             onOpenDocs={() => setDocsProjectId(selected.id)}
+            apiEndpointCount={(activeData?.apiCollections ?? [])
+              .filter((c) => c.projectId === selected.id)
+              .reduce((n, c) => n + countCollectionRequests(c.items), 0)}
+            onOpenApi={() => {
+              setApiFocusProjectId(selected.id);
+              openPage('api');
+            }}
+            onImportSwagger={() =>
+              openSwaggerBuilder({ source: 'url', target: 'existing-project', projectId: selected.id })
+            }
             onAddMemo={(text, dueAt, urgent) => addMemo(selected.id, text, dueAt, urgent)}
             onToggleMemoDone={(id) => mutateMemo(selected.id, id, (m) => (m.done = !m.done))}
             onToggleMemoUrgent={(id) => mutateMemo(selected.id, id, (m) => (m.urgent = !m.urgent))}
@@ -1208,7 +1331,10 @@ export default function App() {
               />
             </div>
         ) : (
-          <EmptyState onCreate={() => setEditing({ kind: 'project' })} />
+          <EmptyState
+            onCreate={() => setEditing({ kind: 'project' })}
+            onSwaggerCreate={() => openSwaggerBuilder()}
+          />
         )}
       </main>
 
@@ -1217,6 +1343,10 @@ export default function App() {
         <ProjectEditor
           initial={editing.project}
           onClose={() => setEditing(null)}
+          onOpenSwaggerCreate={() => {
+            setEditing(null);
+            openSwaggerBuilder();
+          }}
           onSave={(v) => {
             update((d) => {
               if (editing.project) {
@@ -1505,14 +1635,27 @@ function SideAction({
   );
 }
 
-function EmptyState({ onCreate }: { onCreate: () => void }) {
+function EmptyState({
+  onCreate,
+  onSwaggerCreate,
+}: {
+  onCreate: () => void;
+  onSwaggerCreate?: () => void;
+}) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 text-gray-400">
       <Layers size={40} />
       <p className="text-sm">还没有项目，先创建一个吧</p>
-      <Button onClick={onCreate}>
-        <Plus size={16} /> 新建项目
-      </Button>
+      <div className="flex items-center gap-2">
+        {onSwaggerCreate && (
+          <Button variant="outline" onClick={onSwaggerCreate}>
+            <Globe size={16} /> Swagger 链接建项
+          </Button>
+        )}
+        <Button onClick={onCreate}>
+          <Plus size={16} /> 新建项目
+        </Button>
+      </div>
     </div>
   );
 }
@@ -1535,6 +1678,9 @@ interface ProjectViewProps {
   onCopy: (text: string, what: string) => void;
   onOpenLogin: (url: string, username: string, password: string, tenant?: string, accountId?: string) => void;
   onOpenDocs: () => void;
+  apiEndpointCount?: number;
+  onOpenApi?: () => void;
+  onImportSwagger?: () => void;
   onAddMemo: (text: string, dueAt: number | undefined, urgent: boolean) => void;
   onToggleMemoDone: (id: string) => void;
   onToggleMemoUrgent: (id: string) => void;
@@ -1620,6 +1766,17 @@ function ProjectView(props: ProjectViewProps) {
             </span>
           ))}
           <div className="flex shrink-0 items-center gap-2">
+            {props.onOpenApi && (
+              <Button variant="outline" onClick={props.onOpenApi}>
+                <Zap size={13} /> 接口调试
+                {(props.apiEndpointCount ?? 0) > 0 ? ` (${props.apiEndpointCount})` : ''}
+              </Button>
+            )}
+            {props.onImportSwagger && (props.apiEndpointCount ?? 0) === 0 && (
+              <Button variant="outline" onClick={props.onImportSwagger}>
+                <Globe size={13} /> 导入 Swagger
+              </Button>
+            )}
             <Button variant="outline" onClick={props.onEditProject}>
               <Pencil size={13} /> 编辑
             </Button>

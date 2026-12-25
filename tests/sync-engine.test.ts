@@ -277,4 +277,74 @@ describe('forcePush / forcePull', () => {
 
     expect(result.kind).toBe('replaced');
   });
+
+  it('AI 翻译渠道配置跨设备端到端加密同步（远端密文零明文泄露，拉取与并发合并完整还原）', async () => {
+    const dataA = vaultData([project('p1', '网关', 1000)]);
+    dataA.settings.updatedAt = 2000;
+    dataA.settings.translate = {
+      enabled: true,
+      provider: 'deepseek',
+      displayMode: 'replace',
+      targetLang: 'zh-CN',
+      nativeLang: 'zh-CN',
+      foreignLang: 'en',
+      inputTrigger: 'triple-space',
+      providers: {
+        deepseek: {
+          apiKey: 'sk-deepseek-top-secret-key-2026',
+          model: 'deepseek-chat',
+          systemPrompt: '保持微服务术语原样',
+        },
+        baidu: {
+          appId: '20268888',
+          apiKey: 'baidu-secret-999',
+        },
+      },
+    };
+
+    const devA = await createEncryptedVault(dataA, 'master-sync-pw', FAST_KDF);
+    const provider = new FakeProvider();
+
+    // 1. 设备 A 首次推送到远端同步后端
+    await syncWithProvider(provider, devA.encrypted, devA.dek);
+    expect(provider.remote).toBeTruthy();
+
+    // 验证远端密文快照中绝不包含任何明文 API Key 或提示词
+    const remoteSerialized = JSON.stringify(provider.remote);
+    expect(remoteSerialized).not.toContain('sk-deepseek-top-secret-key-2026');
+    expect(remoteSerialized).not.toContain('baidu-secret-999');
+    expect(remoteSerialized).not.toContain('保持微服务术语原样');
+
+    // 2. 设备 B（同一保险箱旧版本，且本地单独填过 OpenAI 密钥）执行 syncWithProvider 拉取合并
+    const { reencryptData } = await import('../lib/vault-core');
+    const dataB = vaultData([project('p1', '网关', 1000)]);
+    dataB.settings.updatedAt = 1500;
+    dataB.settings.translate = {
+      provider: 'openai',
+      providers: {
+        openai: { apiKey: 'sk-openai-device-b-key', model: 'gpt-4o-mini' },
+      },
+    };
+    const devBEnc = await reencryptData(devA.encrypted, dataB, devA.dek);
+
+    const syncRes = await syncWithProvider(provider, devBEnc, devA.dek);
+    expect(syncRes.mergedEncrypted).toBeTruthy();
+
+    const mergedOnB = await decryptVaultData(syncRes.mergedEncrypted!, devA.dek);
+    expect(mergedOnB.settings.translate?.provider).toBe('deepseek');
+    expect(mergedOnB.settings.translate?.displayMode).toBe('replace');
+    expect(mergedOnB.settings.translate?.providers?.deepseek).toEqual({
+      apiKey: 'sk-deepseek-top-secret-key-2026',
+      model: 'deepseek-chat',
+      systemPrompt: '保持微服务术语原样',
+    });
+    expect(mergedOnB.settings.translate?.providers?.baidu).toEqual({
+      appId: '20268888',
+      apiKey: 'baidu-secret-999',
+    });
+    // 设备 B 自己配过的 OpenAI 密钥同样在合并后保留
+    expect(mergedOnB.settings.translate?.providers?.openai?.apiKey).toBe(
+      'sk-openai-device-b-key',
+    );
+  });
 });

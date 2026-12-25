@@ -178,6 +178,33 @@ export function mergeVaults(
     }
     imported += mergeProjectsInto(ws.projects, inWs.projects, ids);
     if (inWs.dashboard) ws.dashboard = remapDashboard(inWs.dashboard, ids);
+    if (inWs.apiCollections?.length) {
+      const cols = ws.apiCollections ?? (ws.apiCollections = []);
+      for (const c of inWs.apiCollections) {
+        const remapped = {
+          ...structuredClone(c),
+          projectId: c.projectId ? (ids.projects.get(c.projectId) ?? c.projectId) : undefined,
+        };
+        const existing = cols.find((x) => x.id === remapped.id || sameName(x.name, remapped.name));
+        if (!existing) cols.push({ ...remapped, id: uid() });
+        else if (remapped.updatedAt > existing.updatedAt) Object.assign(existing, remapped, { id: existing.id });
+      }
+    }
+    if (inWs.apiEnvironments?.length) {
+      const envs = ws.apiEnvironments ?? (ws.apiEnvironments = []);
+      for (const e of inWs.apiEnvironments) {
+        const remapped = {
+          ...structuredClone(e),
+          projectId: e.projectId ? (ids.projects.get(e.projectId) ?? e.projectId) : undefined,
+        };
+        const existing = envs.find((x) => x.id === remapped.id || sameName(x.name, remapped.name));
+        if (!existing) envs.push({ ...remapped, id: uid() });
+        else if (remapped.updatedAt > existing.updatedAt) Object.assign(existing, remapped, { id: existing.id });
+      }
+    }
+    if (inWs.apiGlobalVariables?.length && !ws.apiGlobalVariables?.length) {
+      ws.apiGlobalVariables = structuredClone(inWs.apiGlobalVariables);
+    }
     ws.updatedAt = Math.max(ws.updatedAt ?? 0, inWs.updatedAt ?? Date.now());
   }
 
@@ -629,6 +656,9 @@ function normalize(data: VaultData): VaultData {
   out.settings = data.settings ?? out.settings;
   out.tombstones = data.tombstones ?? out.tombstones;
   out.projects = (data.projects ?? []).map(normalizeProject);
+  out.apiCollections = data.apiCollections ? structuredClone(data.apiCollections) : undefined;
+  out.apiEnvironments = data.apiEnvironments ? structuredClone(data.apiEnvironments) : undefined;
+  out.apiGlobalVariables = data.apiGlobalVariables ? structuredClone(data.apiGlobalVariables) : undefined;
   out.workspaces = (data.workspaces ?? []).map(normalizeWorkspace);
   out.activeWorkspaceId = data.activeWorkspaceId;
   ensureVaultWorkspaces(out);
@@ -642,6 +672,9 @@ function normalizeWorkspace(ws: Workspace): Workspace {
     name: ws.name ?? '默认工作区',
     projects: (ws.projects ?? []).map(normalizeProject),
     dashboard: ws.dashboard,
+    apiCollections: ws.apiCollections ? structuredClone(ws.apiCollections) : undefined,
+    apiEnvironments: ws.apiEnvironments ? structuredClone(ws.apiEnvironments) : undefined,
+    apiGlobalVariables: ws.apiGlobalVariables ? structuredClone(ws.apiGlobalVariables) : undefined,
     createdAt: ws.createdAt ?? t,
     updatedAt: ws.updatedAt ?? t,
   };
@@ -807,6 +840,19 @@ function mergeDashboardRelatedSettings(data: VaultData, incoming: VaultData): vo
   ) {
     data.settings.cnb = structuredClone(incoming.settings.cnb);
   }
+  if (incoming.settings.translate !== undefined) {
+    if (data.settings.translate === undefined) {
+      data.settings.translate = structuredClone(incoming.settings.translate);
+    } else if (incoming.settings.translate.providers) {
+      data.settings.translate = {
+        ...data.settings.translate,
+        providers: {
+          ...structuredClone(incoming.settings.translate.providers),
+          ...(data.settings.translate.providers ?? {}),
+        },
+      };
+    }
+  }
 }
 
 function remapDashboard(dashboard: DashboardConfig, ids: ImportIdMap): DashboardConfig {
@@ -850,11 +896,23 @@ function reidProject(p: Project, ids: ImportIdMap): Project {
   return next;
 }
 function reidWorkspace(ws: Workspace, ids: ImportIdMap): Workspace {
+  const projects = ws.projects.map((p) => reidProject(p, ids));
   return {
     ...ws,
     id: uid(),
-    projects: ws.projects.map((p) => reidProject(p, ids)),
+    projects,
     dashboard: ws.dashboard ? remapDashboard(ws.dashboard, ids) : undefined,
+    apiCollections: ws.apiCollections?.map((c) => ({
+      ...structuredClone(c),
+      id: uid(),
+      projectId: c.projectId ? (ids.projects.get(c.projectId) ?? c.projectId) : undefined,
+    })),
+    apiEnvironments: ws.apiEnvironments?.map((e) => ({
+      ...structuredClone(e),
+      id: uid(),
+      projectId: e.projectId ? (ids.projects.get(e.projectId) ?? e.projectId) : undefined,
+    })),
+    apiGlobalVariables: ws.apiGlobalVariables ? structuredClone(ws.apiGlobalVariables) : undefined,
     createdAt: ws.createdAt ?? Date.now(),
     updatedAt: ws.updatedAt ?? Date.now(),
   };

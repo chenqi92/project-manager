@@ -1,10 +1,12 @@
 import { useState } from 'react';
-import { Braces, Copy, FolderGit2, KeyRound, Plus, RefreshCw, Trash2, Zap } from 'lucide-react';
-import { Button, Modal, Segmented, Toggle, cx } from '@/components/ui';
-import { requestHost } from '@/lib/feeds';
+import { Braces, Copy, FolderGit2, KeyRound, RefreshCw, Zap } from 'lucide-react';
+import { Button, Modal, Toggle, cx } from '@/components/ui';
 import type { VaultData } from '@/lib/types';
+import { produce } from '@/lib/vault-ops';
+import { commitWorkspaceDraft, prepareWorkspaceDraft, workspaceScopedData } from '@/lib/workspace';
 import { JsonTreeView, parseJson } from './JsonView';
 import { CnbPage } from './CnbPage';
+import { ApiWorkbench } from './ApiWorkbench';
 
 type Tab = 'pw' | 'json' | 'api' | 'cnb';
 
@@ -55,7 +57,22 @@ export function ToolsModal({
           />
         )}
         {tab === 'api' && (
-          <ApiTester networkEnabled={networkEnabled} onEnableNetwork={onEnableNetwork} onCopy={onCopy} />
+          <ApiWorkbench
+            compact
+            data={workspaceScopedData(data)}
+            onUpdate={(recipe) =>
+              onSave(
+                produce(data, (draft) => {
+                  prepareWorkspaceDraft(draft);
+                  recipe(draft);
+                  commitWorkspaceDraft(draft);
+                }),
+              )
+            }
+            onCopy={onCopy}
+            networkEnabled={networkEnabled}
+            onEnableNetwork={onEnableNetwork}
+          />
         )}
         {tab === 'cnb' && <CnbPage embedded data={data} onSave={onSave} onCopy={onCopy} />}
       </div>
@@ -96,18 +113,6 @@ function ToolNav({
       {icon}
       {label}
     </button>
-  );
-}
-
-function NetGate({ onEnable, what }: { onEnable: () => void; what: string }) {
-  return (
-    <div className="rounded-[14px] border border-gray-200 bg-surface p-8 text-center">
-      <p className="text-sm text-gray-500">{what}需联网请求，默认关闭。</p>
-      <Button className="mt-3" onClick={onEnable}>
-        开启联网功能
-      </Button>
-      <p className="mt-2 text-[11px] text-gray-400">也可在「设置 → 联网功能」里开启/关闭。</p>
-    </div>
   );
 }
 
@@ -400,344 +405,6 @@ function JsonTool({
           </div>
         )}
       </div>
-    </div>
-  );
-}
-
-// ============================ 接口测试 ============================
-
-interface HeaderRow {
-  id: number;
-  key: string;
-  value: string;
-}
-
-let headerRowSeq = 1;
-const newHeaderRow = (): HeaderRow => ({ id: headerRowSeq++, key: '', value: '' });
-
-// 常见请求头名（key 输入框 datalist 提示，类 Postman）
-const HEADER_NAMES = [
-  'Accept',
-  'Accept-Encoding',
-  'Accept-Language',
-  'Authorization',
-  'Cache-Control',
-  'Connection',
-  'Content-Type',
-  'Cookie',
-  'Origin',
-  'Pragma',
-  'Referer',
-  'User-Agent',
-  'X-Api-Key',
-  'X-CSRF-Token',
-  'X-Requested-With',
-];
-
-// 常见请求头对应候选值（键用小写匹配，value 输入框按当前 key 给提示）
-const HEADER_VALUES: Record<string, string[]> = {
-  accept: ['application/json', '*/*', 'text/html', 'application/xml', 'text/plain'],
-  'content-type': [
-    'application/json',
-    'application/x-www-form-urlencoded',
-    'multipart/form-data',
-    'text/plain',
-    'application/xml',
-    'text/xml',
-  ],
-  authorization: ['Bearer ', 'Basic '],
-  'cache-control': ['no-cache', 'no-store', 'max-age=0'],
-  'accept-encoding': ['gzip, deflate, br', 'gzip', 'identity'],
-  'accept-language': ['zh-CN,zh;q=0.9', 'en-US,en;q=0.9', '*'],
-  connection: ['keep-alive', 'close'],
-  pragma: ['no-cache'],
-  'x-requested-with': ['XMLHttpRequest'],
-};
-
-// 一键填入的常用请求头预设
-const HEADER_PRESETS: Array<{ label: string; key: string; value: string }> = [
-  { label: 'Content-Type: JSON', key: 'Content-Type', value: 'application/json' },
-  { label: 'Content-Type: 表单', key: 'Content-Type', value: 'application/x-www-form-urlencoded' },
-  { label: 'Accept: JSON', key: 'Accept', value: 'application/json' },
-  { label: 'Authorization: Bearer', key: 'Authorization', value: 'Bearer ' },
-  { label: 'X-Requested-With', key: 'X-Requested-With', value: 'XMLHttpRequest' },
-];
-
-const HDR_NAMES_LIST = 'pem-hdr-names';
-const valueListId = (key: string): string | undefined => {
-  const k = key.trim().toLowerCase();
-  return HEADER_VALUES[k] ? `pem-hdrval-${k}` : undefined;
-};
-
-interface ApiResp {
-  status: number;
-  statusText: string;
-  ok: boolean;
-  time: number;
-  size: number;
-  text: string;
-  headers: Array<[string, string]>;
-}
-
-function ApiTester({
-  networkEnabled,
-  onEnableNetwork,
-  onCopy,
-}: {
-  networkEnabled: boolean;
-  onEnableNetwork: () => void;
-  onCopy: (text: string, what: string) => void;
-}) {
-  const [method, setMethod] = useState('GET');
-  const [url, setUrl] = useState('');
-  const [body, setBody] = useState('');
-  const [headers, setHeaders] = useState<HeaderRow[]>([newHeaderRow()]);
-  const [useBrowserUa, setUseBrowserUa] = useState(true);
-  const [customUa, setCustomUa] = useState(navigator.userAgent);
-  const [sendCookies, setSendCookies] = useState(false);
-  const [resp, setResp] = useState<ApiResp | null>(null);
-  const [respView, setRespView] = useState<'tree' | 'raw'>('tree');
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  const setHeader = (id: number, patch: Partial<HeaderRow>) =>
-    setHeaders((rows) => rows.map((r) => (r.id === id ? { ...r, ...patch } : r)));
-  const addHeader = () => setHeaders((rows) => [...rows, newHeaderRow()]);
-  const removeHeader = (id: number) =>
-    setHeaders((rows) => (rows.length <= 1 ? [newHeaderRow()] : rows.filter((r) => r.id !== id)));
-  // 预设一键填入：优先复用第一行空行，否则新增一行。
-  const addPreset = (key: string, value: string) =>
-    setHeaders((rows) => {
-      const empty = rows.find((r) => !r.key.trim() && !r.value.trim());
-      if (empty) return rows.map((r) => (r.id === empty.id ? { ...r, key, value } : r));
-      return [...rows, { ...newHeaderRow(), key, value }];
-    });
-
-  const send = async () => {
-    setErr('');
-    setResp(null);
-    if (!url.trim()) return setErr('请输入 URL');
-    if (!(await requestHost(url))) return setErr('未授权访问该地址');
-    setBusy(true);
-    const t0 = Date.now();
-    try {
-      const h = new Headers();
-      for (const row of headers) {
-        const k = row.key.trim();
-        if (k) h.set(k, row.value);
-      }
-      // 自定义 User-Agent：扩展页已获得目标主机权限，跨源请求不过 CORS 预检，可直接改。
-      if (!useBrowserUa && customUa.trim()) h.set('User-Agent', customUa.trim());
-      const init: RequestInit = {
-        method,
-        headers: h,
-        signal: AbortSignal.timeout(20000),
-        credentials: sendCookies ? 'include' : 'omit',
-      };
-      if (method !== 'GET' && method !== 'HEAD' && body.trim()) {
-        init.body = body;
-        if (!h.has('Content-Type')) h.set('Content-Type', 'application/json');
-      }
-      const r = await fetch(url, init);
-      const text = await r.text();
-      const respHeaders = [...r.headers.entries()];
-      setResp({
-        status: r.status,
-        statusText: r.statusText,
-        ok: r.ok,
-        time: Date.now() - t0,
-        size: new Blob([text]).size,
-        text,
-        headers: respHeaders,
-      });
-      setRespView(parseJson(text).ok ? 'tree' : 'raw');
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (!networkEnabled) return <NetGate onEnable={onEnableNetwork} what="接口测试" />;
-
-  const parsedResp = resp ? parseJson(resp.text) : null;
-
-  return (
-    <div className="rounded-[14px] border border-gray-200 bg-surface p-4">
-      <div className="mb-1 text-[13px] font-bold">接口测试</div>
-      <div className="mb-3.5 text-[11.5px] text-gray-400">
-        轻量调试面板。请求由你手动发起、发往你填写的地址，发送前会申请对该域名的访问授权。
-      </div>
-      <div className="mb-3 flex flex-wrap items-center gap-2.5">
-        <Segmented
-          value={method}
-          onChange={setMethod}
-          options={['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].map((m) => ({ value: m, label: m }))}
-        />
-        <input
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          placeholder="https://api.example.com/..."
-          className="h-10 min-w-0 flex-1 rounded-[10px] border-[1.5px] border-gray-200 bg-gray-50 px-3.5 font-mono text-[12.5px] text-gray-800 outline-none focus:border-brand-500"
-        />
-        <Button disabled={busy} onClick={send}>
-          {busy ? '发送中…' : '发送'}
-        </Button>
-      </div>
-
-      {/* 请求头 */}
-      <div className="mb-3 rounded-[11px] border border-gray-200 bg-gray-50 p-3">
-        {/* 常用请求头名 / 按 key 提供候选值（类 Postman 自动补全） */}
-        <datalist id={HDR_NAMES_LIST}>
-          {HEADER_NAMES.map((n) => (
-            <option key={n} value={n} />
-          ))}
-        </datalist>
-        {Object.entries(HEADER_VALUES).map(([k, vals]) => (
-          <datalist key={k} id={`pem-hdrval-${k}`}>
-            {vals.map((v) => (
-              <option key={v} value={v} />
-            ))}
-          </datalist>
-        ))}
-
-        <div className="mb-2 flex items-center justify-between">
-          <span className="text-[12px] font-bold text-gray-600">请求头 Headers</span>
-          <button
-            onClick={addHeader}
-            className="flex items-center gap-1 text-[11.5px] font-semibold text-brand-600 hover:underline"
-          >
-            <Plus size={13} /> 添加
-          </button>
-        </div>
-        <div className="mb-2.5 flex flex-wrap gap-1.5">
-          {HEADER_PRESETS.map((p) => (
-            <button
-              key={p.label}
-              onClick={() => addPreset(p.key, p.value)}
-              title={`${p.key}: ${p.value}`}
-              className="rounded-full border border-gray-200 bg-surface px-2.5 py-1 text-[11px] font-medium text-gray-600 transition-colors hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700"
-            >
-              + {p.label}
-            </button>
-          ))}
-        </div>
-        <div className="space-y-2">
-          {headers.map((row) => (
-            <div key={row.id} className="flex items-center gap-2">
-              <input
-                value={row.key}
-                onChange={(e) => setHeader(row.id, { key: e.target.value })}
-                list={HDR_NAMES_LIST}
-                placeholder="Header 名，如 Authorization"
-                className="h-9 w-[42%] min-w-0 rounded-[9px] border border-gray-200 bg-surface px-3 font-mono text-[12px] text-gray-800 outline-none focus:border-brand-500"
-              />
-              <input
-                value={row.value}
-                onChange={(e) => setHeader(row.id, { value: e.target.value })}
-                list={valueListId(row.key)}
-                placeholder="值，如 Bearer xxx"
-                className="h-9 min-w-0 flex-1 rounded-[9px] border border-gray-200 bg-surface px-3 font-mono text-[12px] text-gray-800 outline-none focus:border-brand-500"
-              />
-              <button
-                onClick={() => removeHeader(row.id)}
-                title="删除该行"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] border border-gray-200 bg-surface text-gray-400 hover:bg-gray-100 hover:text-danger"
-              >
-                <Trash2 size={14} />
-              </button>
-            </div>
-          ))}
-        </div>
-
-        {/* User-Agent / 凭据 */}
-        <div className="mt-3 space-y-2 border-t border-gray-200 pt-3">
-          <label className="flex items-center gap-2 text-[12px] text-gray-600">
-            <Toggle checked={useBrowserUa} onChange={setUseBrowserUa} />
-            使用当前浏览器 User-Agent
-          </label>
-          {!useBrowserUa && (
-            <input
-              value={customUa}
-              onChange={(e) => setCustomUa(e.target.value)}
-              placeholder="自定义 User-Agent"
-              className="h-9 w-full rounded-[9px] border border-gray-200 bg-surface px-3 font-mono text-[11.5px] text-gray-800 outline-none focus:border-brand-500"
-            />
-          )}
-          <label className="flex items-center gap-2 text-[12px] text-gray-600">
-            <Toggle checked={sendCookies} onChange={setSendCookies} />
-            携带 Cookie 凭据（credentials: include）
-          </label>
-        </div>
-      </div>
-
-      {method !== 'GET' && method !== 'HEAD' && (
-        <textarea
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          placeholder="请求体（可选，默认按 JSON 发送）"
-          className="mb-3 h-[76px] w-full resize-y rounded-[11px] border-[1.5px] border-gray-200 bg-gray-50 px-3.5 py-2.5 font-mono text-[12.5px] leading-relaxed text-gray-800 outline-none focus:border-brand-500"
-        />
-      )}
-      {err && <p className="mb-2 text-[12px] text-danger">{err}</p>}
-      {resp && (
-        <>
-          <div className="mb-2 flex flex-wrap items-center gap-2.5">
-            <span
-              className={cx(
-                'rounded-full px-2.5 py-0.5 text-[11px] font-bold',
-                resp.ok ? 'bg-okbg text-ok' : 'bg-dangerbg text-danger',
-              )}
-            >
-              {resp.status} {resp.statusText}
-            </span>
-            <span className="text-[11.5px] text-gray-400">耗时 {resp.time}ms</span>
-            <span className="text-[11.5px] text-gray-400">
-              {resp.size < 1024 ? `${resp.size} B` : `${(resp.size / 1024).toFixed(1)} KB`}
-            </span>
-            {parsedResp?.ok && typeof parsedResp.value === 'object' && parsedResp.value !== null && (
-              <Segmented
-                value={respView}
-                onChange={setRespView}
-                options={[
-                  { value: 'tree', label: '树形' },
-                  { value: 'raw', label: '原始' },
-                ]}
-              />
-            )}
-            <button
-              onClick={() => onCopy(resp.text, '响应')}
-              className="ml-auto text-[11.5px] font-semibold text-brand-600 hover:underline"
-            >
-              复制响应
-            </button>
-          </div>
-
-          {resp.headers.length > 0 && (
-            <details className="mb-2 rounded-[11px] border border-gray-200 bg-gray-50 px-3 py-2">
-              <summary className="cursor-pointer text-[11.5px] font-semibold text-gray-500">
-                响应头（{resp.headers.length}）
-              </summary>
-              <div className="mt-2 space-y-0.5 font-mono text-[11.5px]">
-                {resp.headers.map(([k, v]) => (
-                  <div key={k} className="flex gap-2 break-all">
-                    <span className="shrink-0 text-violet-600 dark:text-violet-400">{k}:</span>
-                    <span className="text-gray-700 dark:text-gray-200">{v}</span>
-                  </div>
-                ))}
-              </div>
-            </details>
-          )}
-
-          {respView === 'tree' && parsedResp?.ok ? (
-            <JsonTreeView value={parsedResp.value} onCopy={onCopy} />
-          ) : (
-            <pre className="max-h-[360px] overflow-auto rounded-[11px] bg-[#1a1d23] p-3.5 font-mono text-[12px] leading-relaxed text-[#e6e8ee]">
-              {resp.text.slice(0, 200000)}
-            </pre>
-          )}
-        </>
-      )}
     </div>
   );
 }

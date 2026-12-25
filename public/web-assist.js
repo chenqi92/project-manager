@@ -1,7 +1,12 @@
 // Web assist content script.
 // Registered dynamically only after the user enables the feature and grants host access.
 (() => {
-  if (window.__PEM_WEB_ASSIST__) return;
+  if (window.__PEM_WEB_ASSIST__) {
+    if (typeof window.__PEM_WEB_ASSIST_REFRESH__ === 'function') {
+      window.__PEM_WEB_ASSIST_REFRESH__();
+    }
+    return;
+  }
   window.__PEM_WEB_ASSIST__ = true;
 
   let host = null;
@@ -19,6 +24,11 @@
   let workspaceDropdownOpen = false;
   let refreshTimer = 0;
   let lastSent = 0;
+  let lastSentKey = '';
+  let liveLoginDraft = null;
+  let lastObservedHref = location.href;
+  let lastObservedSurface = 'none';
+  let wasLockedState = false;
   let successCheckUntil = 0;
   let successTimer = 0;
   let lockedPrompt = false;
@@ -28,10 +38,12 @@
   let autoTotpBusy = false;
   let lastAutoTotp = { accountId: '', at: 0 };
 
-  const CHECK_DELAYS = [650, 1600, 3200, 6000];
+  const CHECK_DELAYS = [650, 1600, 3200, 6000, 10000];
+  const DEFAULT_CHECK_WINDOW_MS = 45_000;
   const USERNAME_TTL_MS = 10 * 60_000;
   const USERNAME_CAPTURE_CACHE_MS = 90_000;
   const USERNAME_CACHE_KEY = 'pemLastLoginUsername';
+  const knownPasswordInputs = new WeakSet();
 
   const send = (msg) =>
     new Promise((resolve, reject) => {
@@ -54,7 +66,7 @@
 
   const visible = (el) => {
     let current = el;
-    while (current) {
+    while (current && current.nodeType === 1) {
       const style = getComputedStyle(current);
       if (
         current.hidden ||
@@ -64,24 +76,57 @@
         style.opacity === '0'
       )
         return false;
-      current = current.parentElement;
+      current = current.parentElement || current.getRootNode?.()?.host || null;
     }
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
 
-  const passwordFields = () =>
-    Array.from(document.querySelectorAll('input[type="password"]')).filter(
-      (el) => el.value !== undefined && visible(el),
-    );
+  const queryAllDeep = (scopeRoot, selector, depth = 0) => {
+    const out = Array.from(scopeRoot.querySelectorAll(selector));
+    if (depth >= 4) return out;
+    for (const el of scopeRoot.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        out.push(...queryAllDeep(el.shadowRoot, selector, depth + 1));
+      }
+    }
+    return out;
+  };
 
-  // auth(?!ors?\b) 放过 author/authors（博客、后台作者管理页）；cas 加词边界避免命中 cascade。
-  const LOGIN_PAGE_RE = /(login|signin|sign-in|auth(?!ors?\b)|sso|oauth|openid|\bcas\b|passport|signup|sign-up|register|registration|create.?account|登录|登陆|认证|注册|创建账号|创建账户)/i;
+  const trackPasswordInputs = (scopeRoot = document) => {
+    for (const el of queryAllDeep(
+      scopeRoot,
+      'input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"]',
+    )) {
+      knownPasswordInputs.add(el);
+    }
+  };
+
+  const passwordFields = () => {
+    trackPasswordInputs();
+    return queryAllDeep(document, 'input').filter((el) => {
+      if (el.value === undefined || !visible(el) || el.disabled || el.readOnly) return false;
+      if (el.type === 'password') return true;
+      if (el.type === 'text' || !el.getAttribute('type')) {
+        if (knownPasswordInputs.has(el)) return true;
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        return ac === 'current-password' || ac === 'new-password';
+      }
+      return false;
+    });
+  };
+
+  // auth(?!ors?\b) 放过 author/authors；认证限定身份/统一/登录认证，避免误伤「实名认证/企业认证」。
+  const LOGIN_PAGE_RE = /(login|signin|sign-in|auth(?!ors?\b)|sso|oauth|openid|\bcas\b|passport|signup|sign-up|register|registration|create.?account|登录|登陆|(?:统一|身份|用户|登录|安全)认证|^认证(?:中心|平台|系统)?$|注册|创建账号|创建账户)/i;
+  const CERT_FALSE_POSITIVE_RE = /(实名认证|企业认证|资质认证|商家认证|开发者认证|机构认证)/i;
+  const ADMIN_AUTH_PATH_RE = /\/(?:auth|system|admin)\/(?:users?|roles?|menus?|permissions?|depts?|logs?|clients?|dicts?)\b/i;
   // 只保留明确的登录/注册动作词。确定/提交/下一步/next/continue/submit 这类词任何
   // CRUD 表单都有，曾把后台管理表单整体判成登录上下文（保存/填充提示误弹的主因之一）。
-  const LOGIN_ACTION_RE = /(login|log in|sign in|signin|sign up|signup|register|create.?account|登录|登陆|注册|创建账号|创建账户)/i;
+  const LOGIN_ACTION_RE = /(login|log\s*in|sign\s*in|signin|sign\s*up|signup|register|create.?account|登\s*录|登\s*陆|注\s*册|创建账号|创建账户)/i;
+  const STEP_NEXT_ACTION_RE = /(登\s*录|登\s*陆|sign\s*in|log\s*in|下一步|next|continue|继续)/i;
   const SEARCH_CONTEXT_RE = /(search|query|keyword|filter|搜索|查询|筛选|过滤|重置|列表|创建时间|用户管理|部门|状态|新增|新建|添加|编辑|删除|导出|导入|批量|操作)/i;
-  const FEDERATED_ACTION_RE = /(sign\s*in|log\s*in|login|continue|connect|authorize|auth|sso|oauth|登录|登陆|继续|授权|绑定|关联)/i;
+  const NON_USER_SECRET_PW_RE = /(api[\s_.-]?key|secret[\s_.-]?key|access[\s_.-]?key|app[\s_.-]?secret|client[\s_.-]?secret|private[\s_.-]?key|webhook|access[\s_.-]?token|refresh[\s_.-]?token|bot[\s_.-]?token|smtp|redis|mysql|postgres|pgsql|mongo|jdbc|datasource|db[\s_.-]?pass|oss|minio|s3[\s_.-]?secret|cos[\s_.-]?secret|qiniu|ftp|sftp|ssh|proxy[\s_.-]?pass|keystore|cert[\s_.-]?pass|pay[\s_.-]?key|merchant[\s_.-]?key|接口密钥|访问密钥|应用密钥|私钥|令牌|数据库密码|连接密码|服务密码|代理密码|加密密钥|签名密钥|证书密码|支付密钥|商户密钥)/i;
+  const FEDERATED_ACTION_RE = /(sign\s*in|log\s*in|login|continue\s+with|connect|authorize|oauth|sso|登\s*录|登\s*陆|通过.*继续|使用.*继续|第三方登录|快捷登录)/i;
   const FEDERATED_PROVIDERS = [
     ['Google', /\bgoogle\b|谷歌/i],
     ['GitHub', /\bgithub\b/i],
@@ -128,13 +173,44 @@
     return parts.join(' ').toLowerCase();
   };
 
-  // 页面级登录上下文：只看标题、主机名、路径末段和 hash 路由末段。
-  // 不看完整 URL —— 中间路径 / 查询串常带 auth、state 等误导词。
+  const logicalFormScope = (anchor) => {
+    if (!anchor) return document;
+    if (anchor.form) return anchor.form;
+    const dialog = anchor.closest?.(
+      '[role="dialog"], dialog, .modal, .el-dialog, .ant-modal, .arco-modal, .layui-layer',
+    );
+    let cur = anchor.parentElement;
+    let best = null;
+    for (let i = 0; i < 8 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+      const inputs = Array.from(
+        cur.querySelectorAll('input:not([type="hidden"]), select, textarea'),
+      ).filter(visible);
+      if (inputs.length > 9) break;
+      const hasAction = Boolean(
+        cur.querySelector('button, input[type="submit"], input[type="button"], [role="button"], a'),
+      );
+      if (inputs.length >= 2 || (inputs.length >= 1 && hasAction)) {
+        best = cur;
+        if (/login|signin|sign-in|auth|form|card|box|panel/i.test(`${cur.className} ${cur.id}`)) {
+          break;
+        }
+      }
+      if (cur === dialog) break;
+      cur = cur.parentElement;
+    }
+    return best || dialog || document;
+  };
+
+  // 页面级登录上下文：只看标题、主机名、路径末段和 hash 路由末段，排除实名认证与后台管理权限路由。
   const pageLoginContext = () => {
+    const pathAndHash = `${location.pathname || ''} ${location.hash || ''}`;
+    if (ADMIN_AUTH_PATH_RE.test(pathAndHash)) return false;
+    const rawTitle = document.title || '';
+    const safeTitle = CERT_FALSE_POSITIVE_RE.test(rawTitle) ? '' : rawTitle;
     const segs = (location.pathname || '').split('/').filter(Boolean);
     const hashSegs = (location.hash || '').split(/[/?]/).filter(Boolean);
     return LOGIN_PAGE_RE.test(
-      `${document.title || ''} ${location.hostname || ''} ${segs[segs.length - 1] || ''} ${hashSegs[hashSegs.length - 1] || ''}`,
+      `${safeTitle} ${location.hostname || ''} ${segs[segs.length - 1] || ''} ${hashSegs[hashSegs.length - 1] || ''}`,
     );
   };
 
@@ -146,21 +222,19 @@
   };
 
   const usernameFields = () =>
-    Array.from(
-      document.querySelectorAll(
-        'input[type="text"], input[type="email"], input[type="tel"], input[type="search"], input[type="number"], input[inputmode="numeric"], input:not([type])',
-      ),
+    queryAllDeep(
+      document,
+      'input[type="text"], input[type="email"], input[type="tel"], input[type="search"], input[type="number"], input[inputmode="numeric"], input:not([type])',
     ).filter((el) => {
-      if (el.type === 'password' || !visible(el)) return false;
+      if (el.type === 'password' || knownPasswordInputs.has(el) || !visible(el) || el.disabled || el.readOnly) return false;
       const text = fieldText(el);
       if (/(search|query|keyword|验证码|验证|code|otp|totp)/i.test(text)) return false;
       if (looksLikeSearchFilter(el)) return false;
       return (
-        document.activeElement === el ||
         el.type === 'email' ||
         el.autocomplete === 'username' ||
         el.autocomplete === 'email' ||
-        /(user|username|email|account|login|phone|mobile|apple.?id|账号|账户|邮箱|邮件|手机|电话|用户名)/i.test(text)
+        /(user|username|email|account|login|phone|mobile|apple.?id|staff|emp|uid|member|账号|账户|邮箱|邮件|手机|电话|用户名|工号|学号|员工号)/i.test(text)
       );
     });
 
@@ -169,17 +243,32 @@
     return LOGIN_PAGE_RE.test(text) || LOGIN_ACTION_RE.test(text) || pageLoginContext();
   };
 
+  // 无密码框页面上的单步账号登录框判定：严格排除页脚订阅邮箱、联系表单、搜索栏及已登录后台表单。
   const loginUsernameFields = () => {
-    const fields = usernameFields().filter((el) => {
-      if (el.autocomplete === 'username' || el.autocomplete === 'email' || el.type === 'email') return true;
-      const text = fieldContextText(el);
-      if (SEARCH_CONTEXT_RE.test(text) && !LOGIN_PAGE_RE.test(text)) return false;
-      return fieldLoginContext(el);
+    const nonAuthFormRe = /(newsletter|subscribe|subscription|contact|feedback|comment|订阅|联系我们|留言|反馈)/i;
+    return usernameFields().filter((el) => {
+      const ctx = fieldContextText(el);
+      if (nonAuthFormRe.test(ctx)) return false;
+      if (SEARCH_CONTEXT_RE.test(ctx) && !LOGIN_PAGE_RE.test(ctx)) return false;
+      const scope = logicalFormScope(el);
+      if (scope && scope !== document) {
+        if (scope.querySelector('textarea')) return false;
+        const controls = Array.from(scope.querySelectorAll('input:not([type="hidden"]), select')).filter(visible);
+        if (controls.length > 4) return false;
+        if (NON_LOGIN_FORM_RE.test(`${ctx} ${(scope.textContent || '').slice(0, 400)}`)) return false;
+      }
+      if (el.autocomplete === 'username') return !isPageAuthenticated() || fieldLoginContext(el);
+      const scopeHasStepBtn =
+        scope &&
+        scope !== document &&
+        Array.from(
+          scope.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a'),
+        ).some((btn) => visible(btn) && STEP_NEXT_ACTION_RE.test(actionText(btn)));
+      if (isPageAuthenticated()) {
+        return LOGIN_ACTION_RE.test(ctx) || Boolean(scopeHasStepBtn && LOGIN_PAGE_RE.test(ctx));
+      }
+      return Boolean(scopeHasStepBtn || fieldLoginContext(el));
     });
-    // 已登录页面（有退出/注销入口）上的邮箱/用户名输入框多是资料、成员管理表单，
-    // 不是登录第一步；除非该字段周边有明确的登录/注册文案。
-    if (fields.length && pageLoggedIn()) return fields.filter(fieldLoginContext);
-    return fields;
   };
 
   const actionText = (el) => {
@@ -216,6 +305,11 @@
   const federatedLoginAction = (target) => {
     const el = target?.closest?.('button, a, [role="button"], input[type="button"], input[type="submit"]');
     if (!el || !visible(el)) return null;
+    const ownVisibleText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (ownVisibleText.length > 48) return null;
+    if (/(联系|客服|分享|帮助|文档|协议|了解更多|绑定|关联|解绑|share|contact|support|help|docs)/i.test(ownVisibleText)) {
+      return null;
+    }
     const text = actionText(el);
     const provider = federatedProviderFromText(text);
     if (!provider || !FEDERATED_ACTION_RE.test(text)) return null;
@@ -303,7 +397,11 @@
     return parts.join(' ').toLowerCase();
   };
 
-  const isTenantField = (el) => TENANT_RE.test(tenantFieldText(el));
+  const LANG_CONTROL_RE =
+    /(?:^|[\s_.:-])(?:lang|locale|language|i18n|theme|timezone)(?:$|[\s_.:-])|语言|简体|繁體|english|日本語/i;
+  const isLangControl = (el) =>
+    LANG_CONTROL_RE.test(`${tenantFieldText(el)} ${(el.textContent || '').slice(0, 60)}`);
+  const isTenantField = (el) => !isLangControl(el) && TENANT_RE.test(tenantFieldText(el));
 
   const readTenantControl = (el) => {
     if (!el) return '';
@@ -355,7 +453,7 @@
     /^(\+?\d{1,4}|(zh|en|ja|ko|fr|de|es|ru|pt|it)([-_][a-z]{2,4})?|(中国|中国大陆|china|usa?|hong\s*kong|taiwan|japan|korea|singapore)\s*\+?\d{1,4}|简体中文|繁體中文|中文(\s*\(.*\))?|english(\s*\(.*\))?|日本語|한국어|français|deutsch|español)$/i;
 
   const tenantForPassword = (pw) => {
-    const scope = pw.form || document;
+    const scope = logicalFormScope(pw);
     const scopes = scope === document ? [scope] : [scope, document];
     for (const current of scopes) {
       // 显式语义字段优先；document 级兜底只接受明确标记，避免抓到页面其它筛选器。
@@ -363,7 +461,7 @@
         current.querySelectorAll(
           'input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[inputmode="numeric"], input:not([type])',
         ),
-      ).find((el) => el.type !== 'password' && el.value && visible(el) && isTenantField(el));
+      ).find((el) => el !== pw && el.type !== 'password' && el.value && visible(el) && isTenantField(el));
       if (input) return readTenantControl(input);
       const select = Array.from(current.querySelectorAll('select')).find(
         (el) => visible(el) && isTenantField(el) && readTenantControl(el),
@@ -386,7 +484,7 @@
       ...Array.from(scope.querySelectorAll('select')),
       ...customSelectControls(scope),
     ].filter((el, index, all) => {
-      if (all.indexOf(el) !== index || !visible(el) || !beforePassword(el, pw)) return false;
+      if (all.indexOf(el) !== index || !visible(el) || !beforePassword(el, pw) || isLangControl(el)) return false;
       const val = readTenantControl(el);
       if (!val) return false;
       const optLabel = el.tagName === 'SELECT' ? cleanTenantText(el.selectedOptions?.[0]?.textContent) : '';
@@ -402,13 +500,12 @@
     return dropdowns.length === 1 ? readTenantControl(dropdowns[0]) : '';
   };
 
-  const captureUsernameFields = (scope) =>
-    Array.from(
-      scope.querySelectorAll(
-        'input[type="text"], input[type="email"], input[type="tel"], input[type="search"], input[type="number"], input[inputmode="numeric"], input:not([type])',
-      ),
+  const captureUsernameFields = (scope, pw) =>
+    queryAllDeep(
+      scope,
+      'input[type="text"], input[type="email"], input[type="tel"], input[type="search"], input[type="number"], input[inputmode="numeric"], input:not([type])',
     ).filter((el) => {
-      if (el.type === 'password' || !el.value || !visible(el)) return false;
+      if (el === pw || el.type === 'password' || knownPasswordInputs.has(el) || !el.value || !visible(el)) return false;
       const text = fieldText(el);
       if (/(search|query|keyword|验证码|验证|code|otp|totp)/i.test(text)) return false;
       if (isTenantField(el)) return false;
@@ -417,8 +514,8 @@
     });
 
   const usernameForPassword = (pw) => {
-    const scope = pw.form || document;
-    const fields = captureUsernameFields(scope);
+    const scope = logicalFormScope(pw);
+    const fields = captureUsernameFields(scope, pw);
     const active = fields.find((el) => el === document.activeElement);
     if (active) return active.value;
 
@@ -437,9 +534,9 @@
 
   // OTP 识别拆成三层：强词直接算；code/token/verify 这类泛词（会命中邀请码、API token、
   // author 等）必须同时长得像短验证码输入框；明确的非 OTP「码」类字段整体排除。
-  const OTP_STRONG_RE = /(otp|totp|\bmfa\b|\b2fa\b|one.?time|authenticator|验证码|校验码|动态码|动态口令|短信码|(verification|security|auth|sms|email)[\s_-]?code)/i;
-  const OTP_WEAK_RE = /(code\b|token\b|verif|验证|口令)/i;
-  const OTP_EXCLUDE_RE = /(invite|referr|promo|coupon|discount|gift|redeem|activation|serial|zip|postal|country|barcode|qrcode|邀请|推荐|优惠|折扣|兑换|激活|序列|卡密|区号|邮编|提取码|访问码|条码|二维码)/i;
+  const OTP_STRONG_RE = /(otp|totp|\bmfa\b|\b2fa\b|one.?time|authenticator|动态码|动态口令|短信码|安全码|(verification|security|auth|sms|email)[\s_-]?code)/i;
+  const OTP_WEAK_RE = /(code\b|token\b|verif|验证码|校验码|验证|口令)/i;
+  const OTP_EXCLUDE_RE = /(invite|referr|promo|coupon|discount|gift|redeem|activation|serial|zip|postal|country|barcode|qrcode|org[_-]?code|dept[_-]?code|role[_-]?code|menu[_-]?code|dict[_-]?code|area[_-]?code|region[_-]?code|stock[_-]?code|credit[_-]?code|tax[_-]?code|邀请|推荐|优惠|折扣|兑换|激活|序列|卡密|区号|邮编|提取码|访问码|条码|二维码|图形验证|图片验证|算式|编码|编号|代码|统一社会信用)/i;
   const otpNumericish = (el) =>
     el.inputMode === 'numeric' ||
     el.type === 'tel' ||
@@ -447,8 +544,8 @@
     (Number(el.maxLength) > 0 && Number(el.maxLength) <= 8);
 
   const otpFields = () =>
-    Array.from(document.querySelectorAll('input:not([type="password"]):not([type="hidden"])')).filter((el) => {
-      if (!visible(el)) return false;
+    queryAllDeep(document, 'input:not([type="password"]):not([type="hidden"])').filter((el) => {
+      if (!visible(el) || knownPasswordInputs.has(el) || el.disabled || el.readOnly) return false;
       if (el.autocomplete === 'one-time-code') return true;
       const text = [
         el.name,
@@ -481,23 +578,24 @@
 
   // 修改/设置自己密码的上下文：即使已登录也要捕获（这是合法的「更新密码」场景）。
   const CHANGE_PW_CONTEXT_RE = /(修改密码|更改密码|重置密码|设置密码|找回密码|忘记密码|新密码|change.?password|reset.?password|update.?password|set.?password|new.?password|forgot)/i;
-  // 管理后台替别人建号/改资料的表单：密码框不当作本人登录凭据。
-  // 「创建账号/账户」不在此列——那是 LOGIN_PAGE_RE 里的注册场景。
-  const NON_LOGIN_FORM_RE = /((新增|新建|添加|编辑|修改|邀请|创建)\s*(用户|成员|员工|人员|管理员)|(新增|新建|添加|编辑|修改|邀请)\s*(账号|账户)|用户管理|成员管理|账号管理|人员管理|(add|create|new|edit|invite)\s+(a\s+)?(user|member|employee|admin)|user\s+management)/i;
+  // 管理后台替别人建号/改资料/系统密钥配置的表单：密码框不当作本人登录凭据。
+  const NON_LOGIN_FORM_RE = /((新增|新建|添加|编辑|修改|邀请|创建|重置)\s*(用户|成员|员工|人员|管理员|子账号|客户)|(新增|新建|添加|编辑|修改|邀请)\s*(账号|账户)|用户管理|成员管理|账号管理|人员管理|系统设置|参数设置|参数配置|基础配置|邮件配置|邮件设置|存储配置|数据源配置|密钥管理|(add|create|new|edit|invite)\s+(a\s+)?(user|member|employee|admin)|user\s+management|system\s+settings)/i;
 
-  // 密码框所在的弹窗容器 / 表单。优先弹窗：管理后台的「新增用户」标题通常在
-  // dialog 里、form 外，取 form 作用域会漏掉这个关键判据。
   const passwordFormScope = (el) =>
     (el.closest &&
       el.closest('[role="dialog"], dialog, .modal, .el-dialog, .ant-modal, .arco-modal, .layui-layer')) ||
     el.form ||
-    null;
+    (logicalFormScope(el) !== document ? logicalFormScope(el) : null);
 
-  // 密码框是否属于「本人登录/注册/改密」而非后台 CRUD 表单：
-  // 1. 改密上下文直接放行；2. 建号/资料类表单、含 textarea 或控件过多的表单排除；
-  // 3. 字段周边有登录/注册文案放行；4. 其余按「页面是否已登录」判断——
-  //    未登录页面上的密码框几乎都是登录/注册，已登录页面上的多是后台内部表单。
+  const scopeHasExplicitLoginAction = (scope) => {
+    if (!scope || scope === document) return false;
+    return Array.from(
+      scope.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a'),
+    ).some((btn) => visible(btn) && LOGIN_ACTION_RE.test(actionText(btn)));
+  };
+
   const passwordLooksLoginRelated = (el) => {
+    if (NON_USER_SECRET_PW_RE.test(passwordFieldText(el))) return false;
     const ctx = fieldContextText(el);
     if (CHANGE_PW_CONTEXT_RE.test(ctx)) return true;
     const scope = passwordFormScope(el);
@@ -511,8 +609,11 @@
     } else if (NON_LOGIN_FORM_RE.test(ctx)) {
       return false;
     }
+    if (isPageAuthenticated()) {
+      return LOGIN_ACTION_RE.test(ctx) || scopeHasExplicitLoginAction(scope);
+    }
     if (LOGIN_PAGE_RE.test(ctx) || LOGIN_ACTION_RE.test(ctx) || pageLoginContext()) return true;
-    return !pageLoggedIn();
+    return true;
   };
 
   const loginPasswordFields = () => passwordFields().filter(passwordLooksLoginRelated);
@@ -684,8 +785,28 @@
         return /(logout|log out|signout|sign out|退出|注销|登出)/i.test(text);
       });
 
-  // hasSuccessHint 要扫最多 220 个按钮（含布局读取），surfaceKind 每次渲染都会间接
-  // 用到它 → 加 2 秒缓存（与 pageTotpSetupContext 同款）。
+  const hasLoggedInShell = () => {
+    if (pageLoginContext()) return false;
+    const navs = Array.from(
+      document.querySelectorAll(
+        'aside, [role="navigation"], .ant-layout-sider, .el-aside, .n-layout-sider, .sidebar, .side-menu',
+      ),
+    ).filter(visible);
+    for (const nav of navs) {
+      const items = Array.from(
+        nav.querySelectorAll('a, [role="menuitem"], .ant-menu-item, .el-menu-item, li'),
+      ).filter(visible);
+      if (items.length >= 4) return true;
+    }
+    const hasTable = Array.from(
+      document.querySelectorAll('.ant-table, .el-table, .vxe-table, table'),
+    ).some(visible);
+    const hasPager = Array.from(
+      document.querySelectorAll('.ant-pagination, .el-pagination, [class*="pagination"]'),
+    ).some(visible);
+    return hasTable && hasPager;
+  };
+
   let loggedInHint = false;
   let loggedInHintAt = 0;
   const pageLoggedIn = () => {
@@ -696,6 +817,29 @@
     return loggedInHint;
   };
 
+  let shellHint = false;
+  let shellHintAt = 0;
+  const isPageAuthenticated = () => {
+    if (pageLoggedIn()) return true;
+    const now = Date.now();
+    if (now - shellHintAt < 2000) return shellHint;
+    shellHintAt = now;
+    shellHint = hasLoggedInShell();
+    return shellHint;
+  };
+
+  const LOGIN_ERROR_TEXT_RE =
+    /(密码错误|账号或密码|用户名或密码|验证码错误|校验码错误|登录失败|认证失败|账号不存在|用户不存在|账户已锁定|账号已锁定|invalid\s+(?:username|password|credentials)|incorrect\s+(?:username|password)|login\s+failed|authentication\s+failed)/i;
+
+  const hasLoginError = () =>
+    Array.from(
+      document.querySelectorAll(
+        '[role="alert"], .el-message--error, .ant-message-error, .ant-notification-notice-error, .ant-form-item-explain-error, .el-form-item__error, .error, .err-msg, .toast',
+      ),
+    )
+      .slice(0, 40)
+      .some((el) => visible(el) && LOGIN_ERROR_TEXT_RE.test((el.textContent || '').slice(0, 240)));
+
   const successSignals = async () => {
     const pws = passwordFields();
     return {
@@ -703,6 +847,7 @@
       filledPasswordFields: pws.filter((el) => el.value).length,
       visibleOtpFields: otpFields().length,
       successHint: hasSuccessHint(),
+      hasLoginError: hasLoginError(),
       totp: await extractTotpSecretAsync(),
     };
   };
@@ -2038,6 +2183,15 @@
     // 站点被静默：不弹任何浮层（横幅 / 锁定提示 / 保存提示）。扩展弹窗仍可手动填充/捕获。
     if (snapshot?.muted) return destroy();
     const surface = surfaceKind();
+    if (lastObservedSurface === 'none' && surface !== 'none') {
+      // 页面从「无登录框」新挂载出登录框（如点击页面登录按钮弹出 Modal）：自动重置此前关闭态。
+      dismissed = false;
+    }
+    lastObservedSurface = surface;
+    if (wasLockedState && snapshot && !snapshot.locked) {
+      dismissed = false;
+    }
+    wasLockedState = Boolean(snapshot?.locked);
     sortMatches(surface);
     // 横幅的「登录」默认就点真正的登录按钮（无验证码直接登录；有滑动验证码/二次校验原地弹出，
     // 由用户完成）——和 1Password 一致。仅当该来源被防循环逻辑判定为「需手动完成验证」时，
@@ -2052,35 +2206,35 @@
       (surface === 'password' ||
         surface === 'username' ||
         (surface === 'otp' && snapshot.matches.some((e) => e.hasTotp)));
-    const shouldShowLocked = snapshot?.locked && (lockedPrompt || (!dismissed && hasLoginSurface));
-    if (!capturePrompt && !shouldShowMatches && !shouldShowLocked) return destroy();
+    // 锁定时：只有用户主动提交了新凭据（lockedPrompt）才弹保存解锁 Modal；
+    // 普通浏览仅在「该站点确实已收录账号（hasSavedSite）」且有登录框时显示轻量顶部胶囊，陌生网站绝不乱弹锁定框。
+    const shouldShowLockedModal = Boolean(snapshot?.locked && lockedPrompt);
+    const shouldShowLockedBanner = Boolean(
+      snapshot?.locked && !lockedPrompt && !dismissed && snapshot?.hasSavedSite && hasLoginSurface,
+    );
+    if (!capturePrompt && !shouldShowMatches && !shouldShowLockedModal && !shouldShowLockedBanner) {
+      return destroy();
+    }
 
     const r = ensureRoot();
-    placeRoot(Boolean(capturePrompt || shouldShowLocked));
+    placeRoot(Boolean(capturePrompt || shouldShowLockedModal));
     const themeClass = modalThemeClass();
-    if (shouldShowLocked) {
-      const lockedTitle = lockedPrompt ? '保存账号' : '项目环境管家已锁定';
-      const lockedText = lockedPrompt
-        ? '要保存这次账号创建或登录，需先解锁项目环境管家。'
-        : '当前页面可以使用项目环境管家，先解锁后即可填充登录。';
-      const lockedHelp = lockedPrompt
-        ? '解锁后回到当前页面，会自动尝试恢复保存提示；也可以在扩展弹窗里手动捕获当前输入。'
-        : '解锁后刷新或回到当前页面，账号建议会自动出现。';
+    if (shouldShowLockedModal) {
       r.innerHTML = `
         <style>${css}</style>
         <div class="modal ${themeClass}">
           <div class="modal-head">
             <div class="logo">PM</div>
-            <div class="modal-title">${esc(lockedTitle)}</div>
+            <div class="modal-title">保存账号</div>
             <button class="modal-close" data-act="close" aria-label="关闭">×</button>
           </div>
           <div class="lock-panel">
             <div class="lock-line">
               <span class="lock-icon">锁</span>
-              <span>${esc(lockedText)}</span>
+              <span>要保存这次账号创建或登录，需先解锁项目环境管家。</span>
             </div>
             <div class="lock-help">
-              ${esc(lockedHelp)}
+              解锁后回到当前页面，会自动尝试恢复保存提示；也可以在扩展弹窗里手动捕获当前输入。
             </div>
             <div class="lock-actions">
               <button class="primary" data-act="unlock-vault">解锁项目环境管家</button>
@@ -2089,6 +2243,35 @@
             </div>
           </div>
           ${message ? `<div class="msg ${tone === 'warn' ? 'warn' : ''}">${esc(message)}</div>` : ''}
+        </div>
+      `;
+      r.querySelectorAll('[data-act]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void onAction(btn.dataset.act, btn.dataset.id);
+        });
+      });
+      return;
+    }
+    if (shouldShowLockedBanner) {
+      r.innerHTML = `
+        <style>${css}</style>
+        <div class="wrap">
+          <div class="card">
+            <div class="row">
+              <div class="logo">PM</div>
+              <div class="text">
+                <div class="title">项目环境管家已锁定</div>
+                <div class="sub">此网站存有登录凭据，解锁后即可填充</div>
+              </div>
+              <div class="actions">
+                <button class="primary" data-act="unlock-vault">解锁</button>
+                <button class="icon" data-act="close" aria-label="关闭">×</button>
+              </div>
+            </div>
+            ${message ? `<div class="msg ${tone === 'warn' ? 'warn' : ''}">${esc(message)}</div>` : ''}
+          </div>
         </div>
       `;
       r.querySelectorAll('[data-act]').forEach((btn) => {
@@ -2659,25 +2842,45 @@
     }, 120);
   };
 
-  const captureCandidate = async () => {
+  const refreshLiveDraft = () => {
     rememberVisibleUsername();
     const pw = pickPasswordField();
-    if (!pw || !pw.value) return;
-
+    if (!pw || !pw.value) return null;
     const username = usernameForPassword(pw);
     if (username) rememberUsername(username);
-
-    const now = Date.now();
-    if (now - lastSent < 1500) return;
-    lastSent = now;
-
-    const candidate = {
+    liveLoginDraft = {
       origin: location.origin,
       url: location.href,
       title: document.title || '',
       username,
       password: pw.value,
       tenant: tenantForPassword(pw) || undefined,
+      at: Date.now(),
+    };
+    return liveLoginDraft;
+  };
+
+  const captureCandidate = async (useFallbackDraft = false) => {
+    const draft =
+      refreshLiveDraft() ||
+      (useFallbackDraft && liveLoginDraft && Date.now() - liveLoginDraft.at < 60_000
+        ? liveLoginDraft
+        : null);
+    if (!draft || !draft.password) return;
+
+    const now = Date.now();
+    const dedupKey = [draft.origin, draft.username || '', draft.password, draft.tenant || ''].join('\0');
+    if (dedupKey === lastSentKey && now - lastSent < 1500) return;
+    lastSent = now;
+    lastSentKey = dedupKey;
+
+    const candidate = {
+      origin: draft.origin,
+      url: draft.url,
+      title: draft.title,
+      username: draft.username,
+      password: draft.password,
+      tenant: draft.tenant,
     };
 
     try {
@@ -2707,8 +2910,10 @@
     if (!authProvider) return;
 
     const now = Date.now();
-    if (now - lastSent < 1500) return;
+    const dedupKey = `${location.origin}\0__fed__\0${authProvider}`;
+    if (dedupKey === lastSentKey && now - lastSent < 1500) return;
     lastSent = now;
+    lastSentKey = dedupKey;
 
     const candidate = {
       origin: location.origin,
@@ -2773,15 +2978,45 @@
     successTimer = setTimeout(() => void confirmCaptureSuccess(), 250);
   };
 
-  const armSuccessChecks = (windowMs = 15_000) => {
+  const armSuccessChecks = (windowMs = DEFAULT_CHECK_WINDOW_MS) => {
     successCheckUntil = Math.max(successCheckUntil, Date.now() + windowMs);
     for (const delay of CHECK_DELAYS) setTimeout(() => void confirmCaptureSuccess(), delay);
   };
 
-  const soonCapture = () => {
+  const soonCapture = (useFallbackDraft = false) => {
     rememberVisibleUsername();
     armSuccessChecks();
-    void captureCandidate();
+    void captureCandidate(useFallbackDraft);
+  };
+
+  const NON_SUBMIT_CLICK_RE =
+    /(^(?:×|✕|✖|取消|关闭|返回|重置|清空|cancel|close|back|reset|clear)$|忘记密码|找回密码|扫码登录|二维码登录|短信登录|验证码登录|获取验证码|发送验证码|重新发送|换一张|看不清|显示密码|隐藏密码|forgot\s*password|send\s*code|get\s*code|show\s*password|hide\s*password|toggle\s*password)/i;
+  const CANCEL_CANDIDATE_CLICK_RE = /(^(?:×|✕|✖|取消|关闭|cancel|close)$|扫码登录|二维码登录)/i;
+
+  const classifyClickTarget = (target) => {
+    if (!target || !target.closest) return 'ignore';
+    if (
+      target.closest(
+        '.ant-input-password-icon, .ant-input-clear-icon, .el-input__clear, .n-base-clear, [role="tab"], .el-tabs__item, .ant-tabs-tab',
+      )
+    ) {
+      return 'ignore';
+    }
+    if (
+      target.closest(
+        '.modal-close, .el-dialog__headerbtn, .ant-modal-close, .arco-modal-close-btn, [aria-label="Close" i], [aria-label="关闭"]',
+      )
+    ) {
+      return 'cancel';
+    }
+    const clickable = target.closest(
+      'button, input[type="submit"], input[type="button"], a, [role="button"], [class*="login-btn"], [class*="btn-login"], [class*="submit-btn"], [class*="btn-submit"]',
+    );
+    if (!clickable) return 'ignore';
+    const label = actionText(clickable);
+    if (CANCEL_CANDIDATE_CLICK_RE.test(label)) return 'cancel';
+    if (NON_SUBMIT_CLICK_RE.test(label)) return 'ignore';
+    return 'submit';
   };
 
   const hostOf = (origin) => {
@@ -2853,7 +3088,7 @@
       // shadow DOM 里的点击会被重定位到宿主：用 composedPath 拿到真实目标。
       const t = path[0] && path[0].nodeType === 1 ? path[0] : e.target;
       // 已登录页面上的「绑定 GitHub / 关联微信」是账号绑定而不是登录，跳过第三方登录捕获。
-      const federated = pageLoggedIn() ? null : federatedLoginAction(t);
+      const federated = isPageAuthenticated() ? null : federatedLoginAction(t);
       if (federated) {
         rememberVisibleUsername();
         // 第三方授权（跳转 / 弹窗）耗时远超普通提交，把成功检测窗口拉长。
@@ -2861,7 +3096,13 @@
         void captureFederatedCandidate(federated.provider);
         return;
       }
-      if (t && t.closest && t.closest('button, input[type="submit"], [role="button"]')) soonCapture();
+      const clickKind = classifyClickTarget(t);
+      if (clickKind === 'cancel') {
+        liveLoginDraft = null;
+        send({ type: 'capture:cancelCandidate' }).catch(() => {});
+        return;
+      }
+      if (clickKind === 'submit') soonCapture();
     },
     true,
   );
@@ -2875,30 +3116,84 @@
   document.addEventListener(
     'focusin',
     (e) => {
-      if (!fromAssistUi(e)) scheduleRefresh();
+      if (!fromAssistUi(e)) {
+        trackPasswordInputs();
+        scheduleRefresh();
+      }
     },
     true,
   );
   document.addEventListener(
     'input',
     (e) => {
-      if (!fromAssistUi(e)) rememberVisibleUsername();
+      if (!fromAssistUi(e)) {
+        trackPasswordInputs();
+        refreshLiveDraft();
+      }
     },
     true,
   );
   document.addEventListener(
     'change',
     (e) => {
-      if (!fromAssistUi(e)) rememberVisibleUsername();
+      if (!fromAssistUi(e)) {
+        trackPasswordInputs();
+        refreshLiveDraft();
+      }
     },
     true,
   );
+
+  // 滑块/图形点选验证码松手自动触发 AJAX 登录的场景（无 button click / submit 事件）
+  const onPointerRelease = (e) => {
+    if (fromAssistUi(e) || !liveLoginDraft || Date.now() - liveLoginDraft.at > 90_000) return;
+    const t = e.target;
+    const meta = `${t?.className || ''} ${t?.id || ''} ${t?.parentElement?.className || ''}`;
+    if (/(verify|slider|geetest|captcha|drag|swipe|move-block|nc_iconfont)/i.test(meta)) {
+      soonCapture(true);
+    }
+  };
+  document.addEventListener('pointerup', onPointerRelease, true);
+  document.addEventListener('mouseup', onPointerRelease, true);
+  document.addEventListener('touchend', onPointerRelease, true);
+
+  const handleUrlOrUnloadTransition = () => {
+    if (liveLoginDraft && Date.now() - liveLoginDraft.at < 30_000) {
+      soonCapture(true);
+    }
+  };
+  window.addEventListener('beforeunload', handleUrlOrUnloadTransition);
+  window.addEventListener('pagehide', handleUrlOrUnloadTransition);
+  window.addEventListener('hashchange', () => {
+    dismissed = false;
+    handleUrlOrUnloadTransition();
+    scheduleRefresh();
+    scheduleSuccessCheck();
+  });
+  window.addEventListener('popstate', () => {
+    dismissed = false;
+    handleUrlOrUnloadTransition();
+    scheduleRefresh();
+    scheduleSuccessCheck();
+  });
+
+  window.__PEM_WEB_ASSIST_REFRESH__ = () => {
+    dismissed = false;
+    scheduleRefresh();
+  };
+
   window.addEventListener('focus', scheduleRefresh);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) scheduleRefresh();
   });
 
   new MutationObserver(() => {
+    if (typeof location === 'undefined') return;
+    if (location.href !== lastObservedHref) {
+      lastObservedHref = location.href;
+      dismissed = false;
+      handleUrlOrUnloadTransition();
+    }
     scheduleRefresh();
     scheduleSuccessCheck();
   }).observe(document.documentElement, {
@@ -2907,6 +3202,8 @@
     attributes: true,
     attributeFilter: ['type', 'style', 'class', 'hidden', 'autocomplete', 'inputmode'],
   });
+
+  trackPasswordInputs();
 
   // 新页面加载时检查上一页提交留下的同源候选。
   rememberVisibleUsername();

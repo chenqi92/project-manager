@@ -586,4 +586,32 @@ describe('web-assist.js banner heuristics and per-site mute', () => {
       Element.prototype.attachShadow = origAttach;
     }
   });
+
+  it('does not pop autofill banner on footer newsletter email input or API secret field', async () => {
+    snapshotMatches = [demoMatch()];
+    document.body.innerHTML = `
+      <footer>
+        <p>订阅产品动态 Newsletter</p>
+        <input type="email" name="email" placeholder="输入邮箱订阅" />
+        <button type="button">订阅</button>
+      </footer>`;
+    await focusAndFlush('input[name="email"]');
+    expect(document.getElementById('pem-web-assist')).toBeNull();
+
+    document.body.innerHTML = `
+      <form>
+        <label>AccessKey Secret <input type="password" name="accessKeySecret" /></label>
+        <button type="button">保存配置</button>
+      </form>`;
+    await focusAndFlush('input[name="accessKeySecret"]');
+    expect(document.getElementById('pem-web-assist')).toBeNull();
+  });
+
+  it('does not treat business dept_code input as OTP field', async () => {
+    snapshotMatches = [demoMatch({ hasTotp: true })];
+    document.body.innerHTML = `<input name="dept_code" placeholder="部门编码" maxlength="6" />`;
+    await focusAndFlush('input');
+    expect(messages.find((msg) => msg.type === 'assist:fillTotp')).toBeUndefined();
+    expect(document.getElementById('pem-web-assist')).toBeNull();
+  });
 });

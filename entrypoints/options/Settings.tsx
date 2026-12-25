@@ -21,6 +21,7 @@ import { applyTheme, type Theme } from '@/lib/theme';
 import type { BioEnrollmentPublic, SyncTargetType, SyncTargetView, VaultData } from '@/lib/types';
 import { produce } from '@/lib/vault-ops';
 import { enrollBiometricCredential, isPlatformAuthAvailable } from '@/lib/webauthn';
+import { getProviderMeta } from '@/lib/translate-providers';
 import { VersionUpdate } from './VersionUpdate';
 
 const LOCK_OPTS = [0, 1, 5, 10, 15, 30, 60];
@@ -54,6 +55,7 @@ export function Settings({
   onOpenSync,
   onOpenIO,
   onOpenCnb,
+  onOpenTranslate,
   onGoHome,
 }: {
   data: VaultData;
@@ -63,6 +65,7 @@ export function Settings({
   onOpenSync: () => void;
   onOpenIO: () => void;
   onOpenCnb: () => void;
+  onOpenTranslate?: () => void;
   onGoHome: () => void;
 }) {
   const { confirm } = useDialog();
@@ -423,13 +426,23 @@ export function Settings({
 
           <SettingsCard title="集成">
             <SettingsRow
+              title="沉浸式翻译"
+              desc={`${getProviderMeta(data.settings.translate?.provider).name} · ${
+                data.settings.translate?.displayMode === 'replace' ? '直接替换原文' : '原文下方双语'
+              } · 输入框互译`}
+              first
+            >
+              <Button variant="outline" onClick={onOpenTranslate}>
+                配置 →
+              </Button>
+            </SettingsRow>
+            <SettingsRow
               title="代码仓库（CNB）"
               desc={
                 data.settings.cnb?.token
                   ? `已连接 · ${data.settings.cnb.orgs?.length ?? 0} 个组织 · 令牌加密存储`
                   : '从 cnb.cool 拉取仓库，按子组织/项目分组浏览'
               }
-              first
             >
               <Button variant="outline" onClick={onOpenCnb}>
                 {data.settings.cnb?.token ? '管理 →' : '去配置 →'}

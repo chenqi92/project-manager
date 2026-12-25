@@ -359,10 +359,12 @@ export function ProjectEditor({
   initial,
   onClose,
   onSave,
+  onOpenSwaggerCreate,
 }: {
   initial?: Project;
   onClose: () => void;
   onSave: (v: { name: string; tags: string[]; note?: string }) => void;
+  onOpenSwaggerCreate?: () => void;
 }) {
   const [name, setName] = useState(initial?.name ?? '');
   const [tags, setTags] = useState((initial?.tags ?? []).join(', '));
@@ -371,6 +373,16 @@ export function ProjectEditor({
   return (
     <Modal title={initial ? '编辑项目' : '新建项目'} onClose={onClose}>
       <div className="flex flex-col gap-3">
+        {!initial && onOpenSwaggerCreate && (
+          <button
+            type="button"
+            onClick={onOpenSwaggerCreate}
+            className="flex items-center justify-between rounded-xl border border-brand-200 bg-pribg/60 px-3.5 py-2.5 text-left text-xs font-semibold text-prid transition hover:bg-pribg"
+          >
+            <span>从 Swagger / OpenAPI 链接直接新建项目并导入接口</span>
+            <span className="font-bold">前往 →</span>
+          </button>
+        )}
         <div>
           <Label>项目名称</Label>
           <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：电商平台" />

@@ -466,4 +466,72 @@ describe('capture.js login credential capture', () => {
 
     expect(latestCaptureCandidate()?.totp).toBeFalsy();
   });
+
+  it('does not capture API key or database secret fields on an admin shell page without logout text', async () => {
+    document.body.innerHTML = `
+      <aside class="ant-layout-sider">
+        <a href="/a">工作台</a><a href="/b">用户</a><a href="/c">订单</a><a href="/d">设置</a>
+      </aside>
+      <form>
+        <label>OpenAI API Key <input type="password" name="apiKey" value="sk-123456" /></label>
+        <button type="submit">保存</button>
+      </form>`;
+
+    await submitAndFlush();
+    expect(latestCaptureCandidate()).toBeUndefined();
+  });
+
+  it('still captures revealed password fields after user toggles eye icon to type=text', async () => {
+    document.body.innerHTML = `
+      <div class="login-box">
+        <select name="lang"><option value="zh-CN" selected>简体中文</option></select>
+        <input type="text" name="username" value="chenqi" />
+        <input type="password" name="password" value="secret-1" />
+        <div class="login-btn">登 录</div>
+      </div>`;
+    const pw = document.querySelector('input[name="password"]') as HTMLInputElement;
+    pw.dispatchEvent(new Event('input', { bubbles: true }));
+    pw.type = 'text';
+
+    await clickAndFlush('.login-btn');
+
+    const c = latestCaptureCandidate();
+    expect(c?.username).toBe('chenqi');
+    expect(c?.password).toBe('secret-1');
+    expect(c?.tenant).toBeUndefined();
+  });
+
+  it('cancels pending candidate when user clicks modal close instead of submitting', async () => {
+    document.body.innerHTML = `
+      <div role="dialog">
+        <button type="button" class="ant-modal-close" aria-label="Close">×</button>
+        <input type="text" name="username" value="chenqi" />
+        <input type="password" name="password" value="half-typed" />
+      </div>`;
+    const pw = document.querySelector('input[name="password"]') as HTMLInputElement;
+    pw.dispatchEvent(new Event('input', { bubbles: true }));
+
+    await clickAndFlush('.ant-modal-close');
+
+    expect(latestCaptureCandidate()).toBeUndefined();
+    expect(messages.some((m) => m.type === 'capture:cancelCandidate')).toBe(true);
+  });
+
+  it('sends updated password immediately even within 1.5s dedup window after fixing a typo', async () => {
+    document.body.innerHTML = `
+      <form>
+        <input type="text" name="username" value="chenqi" />
+        <input type="password" name="password" value="wrong-pw" />
+        <button type="submit">登录</button>
+      </form>`;
+    await submitAndFlush();
+    expect(latestCaptureCandidate()?.password).toBe('wrong-pw');
+
+    const pw = document.querySelector('input[name="password"]') as HTMLInputElement;
+    pw.value = 'fixed-pw';
+    // 仅过 300ms（小于 1500ms 重复抑制窗口）再次提交修改后的密码
+    now += 300;
+    await submitAndFlush();
+    expect(latestCaptureCandidate()?.password).toBe('fixed-pw');
+  });
 });

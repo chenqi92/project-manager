@@ -370,6 +370,12 @@ export function Home({
     <>
       {portalTargets.boardSwitcher && createPortal(boardSwitcher, portalTargets.boardSwitcher)}
       {portalTargets.boardActions && createPortal(boardActions, portalTargets.boardActions)}
+      {!portalTargets.boardActions && (
+        <div className="flex items-center justify-between gap-2 border-b border-gray-200 bg-surface px-6 py-2.5">
+          {boardSwitcher}
+          <div className="flex items-center gap-1.5">{boardActions}</div>
+        </div>
+      )}
 
       <div
         ref={scrollRef}

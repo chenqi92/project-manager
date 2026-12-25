@@ -1,20 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { browser } from 'wxt/browser';
 import {
+  ArrowLeftRight,
   Bell,
   BellOff,
+  ChevronRight,
   Copy,
   ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
+  Languages,
   Lock,
   LogIn,
   Plus,
   RefreshCw,
+  Rows2,
   Search,
   Settings,
   ShieldCheck,
+  Zap,
 } from 'lucide-react';
 import { LockScreen } from '@/components/LockScreen';
 import { TotpBadge } from '@/components/TotpBadge';
@@ -35,6 +40,8 @@ import { allLinks as allVaultLinks, entryMatchesUrl, flatten, matchForUrl, searc
 import { getUsage, recordUse } from '@/lib/usage';
 import type { CapturePending, EnvKind } from '@/lib/types';
 import { allWorkspacesData } from '@/lib/workspace';
+import { looksLikeSwaggerDocPage } from '@/lib/api-interop';
+import { getProviderMeta } from '@/lib/translate-providers';
 import { ENV_KIND_COLORS, ENV_KIND_LABELS, linkUrls, produce } from '@/lib/vault-ops';
 
 const POPUP_RESULT_LIMIT = 30;
@@ -51,6 +58,7 @@ export default function App() {
   const [quickLinkId, setQuickLinkId] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [tabTransMode, setTabTransMode] = useState<'original' | 'bilingual' | 'replace'>('original');
   const [selectedCaptureAccountId, setSelectedCaptureAccountId] = useState('');
   // 顶层没找到密码框、但登录表单在同主域的跨域 iframe 里时，引导一键授权该 iframe 域名后填充。
   const [needGrant, setNeedGrant] = useState<{ entry: FlatEntry; origin: string } | null>(null);
@@ -90,7 +98,21 @@ export default function App() {
   useEffect(() => {
     browser.tabs
       .query({ active: true, currentWindow: true })
-      .then(([t]) => setTab(t ? { id: t.id, url: t.url, title: t.title } : null))
+      .then(([t]) => {
+        setTab(t ? { id: t.id, url: t.url, title: t.title } : null);
+        if (t?.id !== undefined) {
+          browser.tabs
+            .sendMessage(t.id, { type: 'pem:translate-status' })
+            .then((res: { state?: string; mode?: string } | undefined) => {
+              if (res?.state === 'active') {
+                setTabTransMode(res.mode === 'replace' ? 'replace' : 'bilingual');
+              } else {
+                setTabTransMode('original');
+              }
+            })
+            .catch(() => {});
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -485,6 +507,18 @@ export default function App() {
             </button>
           )}
           <button
+            title="打开接口调试工作台"
+            onClick={async () => {
+              await browser.tabs.create({
+                url: browser.runtime.getURL('/options.html?page=api'),
+              });
+              window.close();
+            }}
+            className="rounded-md p-1.5 text-gray-500 hover:bg-gray-100 hover:text-brand-600"
+          >
+            <Zap size={16} />
+          </button>
+          <button
             title="管理全部"
             onClick={() => browser.runtime.openOptionsPage()}
             className="rounded-md p-1.5 text-gray-500 hover:bg-gray-100"
@@ -590,6 +624,24 @@ export default function App() {
               忽略
             </Button>
           </div>
+        </div>
+      )}
+
+      {tab?.url && looksLikeSwaggerDocPage(tab.url, tab.title) && (
+        <div className="flex items-center justify-between gap-2 border-b border-brand-200 bg-pribg/70 px-3 py-2 text-xs">
+          <span className="truncate font-semibold text-prid">检测到接口文档页</span>
+          <Button
+            className="h-7 shrink-0 px-2.5 py-0 text-xs"
+            onClick={async () => {
+              const target =
+                browser.runtime.getURL('/options.html') +
+                `?page=api&swaggerUrl=${encodeURIComponent(tab.url!)}`;
+              await browser.tabs.create({ url: target });
+              window.close();
+            }}
+          >
+            <Zap size={12} /> 新建项目并导入
+          </Button>
         </div>
       )}
 
@@ -754,6 +806,85 @@ export default function App() {
 
       {!query.trim() && (
         <div className="shrink-0 border-t border-gray-200 bg-surface p-3">
+          {canCapture && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-gray-200/90 bg-surface px-2.5 py-1.5 shadow-2xs">
+              <button
+                type="button"
+                title="配置翻译渠道与语言"
+                onClick={async () => {
+                  await browser.tabs.create({
+                    url: browser.runtime.getURL('/options.html?page=translate'),
+                  });
+                  window.close();
+                }}
+                className="group flex min-w-0 items-center gap-2 text-left"
+              >
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-600 transition group-hover:bg-brand-100">
+                  <Languages size={13} />
+                </span>
+                <span className="min-w-0">
+                  <span className="flex items-center gap-0.5 truncate text-[12px] font-semibold text-gray-800 group-hover:text-brand-600">
+                    {getProviderMeta(data?.settings.translate?.provider).shortName}
+                    <ChevronRight size={12} className="shrink-0 text-gray-400 group-hover:text-brand-600" />
+                  </span>
+                </span>
+              </button>
+
+              <div
+                role="group"
+                aria-label="网页翻译模式"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-[9px] border border-gray-200/80 bg-gray-100/90 p-[2.5px]"
+              >
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setTabTransMode('original');
+                    await api.translateTabCmd('restore', tab?.id);
+                  }}
+                  className={cx(
+                    'flex h-[24px] items-center justify-center rounded-[6.5px] px-2 text-[11.5px] font-semibold transition-all',
+                    tabTransMode === 'original'
+                      ? 'bg-surface text-gray-900 shadow-xs'
+                      : 'text-gray-500 hover:text-gray-800',
+                  )}
+                >
+                  原文
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setTabTransMode('bilingual');
+                    await api.translateTabCmd('bilingual', tab?.id);
+                  }}
+                  className={cx(
+                    'flex h-[24px] items-center justify-center gap-1 rounded-[6.5px] px-2 text-[11.5px] font-semibold transition-all',
+                    tabTransMode === 'bilingual'
+                      ? 'bg-brand-600 text-white shadow-[0_2px_6px_-1px_rgba(13,148,136,.4)]'
+                      : 'text-gray-600 hover:bg-surface/70 hover:text-gray-900',
+                  )}
+                >
+                  <Rows2 size={11} />
+                  <span>双语</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setTabTransMode('replace');
+                    await api.translateTabCmd('replace', tab?.id);
+                  }}
+                  className={cx(
+                    'flex h-[24px] items-center justify-center gap-1 rounded-[6.5px] px-2 text-[11.5px] font-semibold transition-all',
+                    tabTransMode === 'replace'
+                      ? 'bg-brand-600 text-white shadow-[0_2px_6px_-1px_rgba(13,148,136,.4)]'
+                      : 'text-gray-600 hover:bg-surface/70 hover:text-gray-900',
+                  )}
+                >
+                  <ArrowLeftRight size={11} />
+                  <span>替换</span>
+                </button>
+              </div>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-2">
             {tab?.url && (
               <Button
@@ -782,7 +913,19 @@ export default function App() {
             )}
             <Button
               variant="ghost"
-              className="col-span-2 h-9 min-w-0 whitespace-nowrap px-2 text-[13px]"
+              className="h-9 min-w-0 whitespace-nowrap px-2 text-[13px]"
+              onClick={async () => {
+                await browser.tabs.create({
+                  url: browser.runtime.getURL('/options.html?page=api'),
+                });
+                window.close();
+              }}
+            >
+              <Zap size={14} /> 接口调试
+            </Button>
+            <Button
+              variant="ghost"
+              className="h-9 min-w-0 whitespace-nowrap px-2 text-[13px]"
               onClick={() => browser.runtime.openOptionsPage()}
             >
               管理全部
@@ -871,16 +1014,36 @@ function collectLoginInputInPage(): CaptureInputResult {
     }
   };
 
-  const pw = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'))
-    .filter((el) => el.value && visible(el))[0];
+  const pw =
+    Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]')).filter(
+      (el) => el.value && visible(el),
+    )[0] ??
+    Array.from(
+      document.querySelectorAll<HTMLInputElement>(
+        'input[type="text"][autocomplete="current-password"], input[type="text"][autocomplete="new-password"]',
+      ),
+    ).filter((el) => el.value && visible(el))[0];
   if (!pw?.value) return { ok: false, reason: '页面上没有已填写的密码框' };
 
-  const scope = pw.form ?? document;
+  const logicalScope = (anchor: HTMLElement): ParentNode => {
+    if ((anchor as HTMLInputElement).form) return (anchor as HTMLInputElement).form!;
+    let cur: HTMLElement | null = anchor.parentElement;
+    let best: HTMLElement | null = null;
+    for (let i = 0; i < 8 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+      const inputs = Array.from(cur.querySelectorAll('input:not([type="hidden"]), select, textarea')).filter(visible);
+      if (inputs.length > 9) break;
+      if (inputs.length >= 2) best = cur;
+      cur = cur.parentElement;
+    }
+    return best ?? document;
+  };
+
+  const scope = logicalScope(pw);
   const allCandidates = Array.from(
     scope.querySelectorAll<HTMLInputElement>(
       'input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[inputmode="numeric"], input:not([type])',
     ),
-  ).filter((el) => el.type !== 'password' && el.value && visible(el));
+  ).filter((el) => el !== pw && el.type !== 'password' && el.value && visible(el));
 
   // 租户 / 企业 / 域字段单独收集，不当作用户名。兼容 tenantName / tenantId、
   // 隐藏字段、原生 select 和常见组件库的自定义下拉。
@@ -929,8 +1092,12 @@ function collectLoginInputInPage(): CaptureInputResult {
     if (itemLabel) parts.push(itemLabel.textContent ?? '');
     return parts.join(' ').toLowerCase();
   };
+  const langControlRe =
+    /(?:^|[\s_.:-])(?:lang|locale|language|i18n|theme|timezone)(?:$|[\s_.:-])|语言|简体|繁體|english|日本語/i;
+  const isLangControl = (el: HTMLElement): boolean =>
+    langControlRe.test(`${tenantFieldText(el)} ${(el.textContent ?? '').slice(0, 60)}`);
   const isTenantField = (el: HTMLElement): boolean =>
-    tenantRe.test(tenantFieldText(el));
+    !isLangControl(el) && tenantRe.test(tenantFieldText(el));
 
   const readTenantControl = (el: HTMLElement): string => {
     if (el instanceof HTMLSelectElement) {
@@ -1000,6 +1167,7 @@ function collectLoginInputInPage(): CaptureInputResult {
       (el, index, all) =>
         all.indexOf(el) === index &&
         visible(el) &&
+        !isLangControl(el) &&
         Boolean(el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) &&
         Boolean(readTenantControl(el)),
     );

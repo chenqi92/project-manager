@@ -1,3 +1,6 @@
+import type { ApiCollection, ApiEnvironment, ApiKeyValue } from './api-types';
+import type { TranslateSettings } from './translate-providers';
+
 // ---------------------------------------------------------------------------
 // 数据模型：项目 → 环境 → 平台/链接 → 多个账号
 // ---------------------------------------------------------------------------
@@ -373,12 +376,18 @@ export interface DashboardConfig {
   activeBoardId?: string;
 }
 
-/** 顶层工作区：个人 / 公司等大范围隔离；每个工作区有独立项目与首页看板。 */
+/** 顶层工作区：个人 / 公司等大范围隔离；每个工作区有独立项目、首页看板与接口调试集合。 */
 export interface Workspace {
   id: string;
   name: string;
   projects: Project[];
   dashboard?: DashboardConfig;
+  /** 类 Postman 接口集合列表（随工作区加密与同步） */
+  apiCollections?: ApiCollection[];
+  /** 类 Postman 接口环境变量套（随工作区加密与同步） */
+  apiEnvironments?: ApiEnvironment[];
+  /** 当前工作区全局接口变量 */
+  apiGlobalVariables?: ApiKeyValue[];
   createdAt: number;
   updatedAt: number;
 }
@@ -437,6 +446,8 @@ export interface VaultSettings {
   floatingMemoHidden?: boolean;
   /** CNB 代码仓库集成（访问令牌 + 要展示的组织） */
   cnb?: CnbConfig;
+  /** 沉浸式网页与输入框翻译配置（含各 AI / 翻译平台密钥，随金库端到端加密存储与同步） */
+  translate?: TranslateSettings;
 }
 
 /** 解密后的保险箱明文数据（仅存在于内存中） */
@@ -449,6 +460,12 @@ export interface VaultData {
   workspaces?: Workspace[];
   /** 当前 UI / 捕获默认写入的工作区。 */
   activeWorkspaceId?: string;
+  /** 当前激活工作区的接口集合镜像 */
+  apiCollections?: ApiCollection[];
+  /** 当前激活工作区的接口环境变量镜像 */
+  apiEnvironments?: ApiEnvironment[];
+  /** 当前激活工作区的全局接口变量镜像 */
+  apiGlobalVariables?: ApiKeyValue[];
   /** 删除墓碑，用于同步合并 */
   tombstones: Tombstone[];
 }
@@ -604,6 +621,8 @@ export interface CaptureSuccessSignals {
   filledPasswordFields: number;
   visibleOtpFields: number;
   successHint: boolean;
+  /** 页面上检测到明确的登录失败错误提示（密码错误/认证失败等），用于拦截假阳性成功判定 */
+  hasLoginError?: boolean;
   /** 页面上展示的 TOTP 设置密钥 / otpauth:// URI（注册二次验证步骤） */
   totp?: string;
 }
@@ -624,6 +643,8 @@ export interface AssistEntry {
 export interface AssistSnapshot {
   locked: boolean;
   enabled: boolean;
+  /** 锁定时用于判断当前网站是否已在保险箱收录，避免对陌生网站乱弹「已锁定」提示 */
+  hasSavedSite?: boolean;
   /** 该站点在按站点静默名单里：页面浮层不再自动弹出任何提示 */
   muted?: boolean;
   origin: string;

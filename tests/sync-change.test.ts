@@ -116,4 +116,24 @@ describe('自动同步变更判断', () => {
 
     expect(hasSyncRelevantChange(before, after)).toBe(true);
   });
+
+  it('沉浸式翻译与 AI 渠道配置变化会触发自动同步', () => {
+    const before = vault([ws('company', '公司')], 'company');
+    const after = structuredClone(before);
+
+    after.settings.translate = {
+      enabled: true,
+      provider: 'deepseek',
+      displayMode: 'bilingual',
+      providers: {
+        deepseek: {
+          apiKey: 'sk-deepseek-sync-test',
+          model: 'deepseek-chat',
+        },
+      },
+    };
+    after.settings.updatedAt = 100;
+
+    expect(hasSyncRelevantChange(before, after)).toBe(true);
+  });
 });

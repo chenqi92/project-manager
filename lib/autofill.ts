@@ -379,11 +379,67 @@ export function fillCredentialsInPage(
     return score >= 5 ? best : strict;
   };
 
-  const pwFields = Array.from(
-    document.querySelectorAll<HTMLInputElement>(
-      'input[type="password"]:not([disabled]):not([readonly])',
-    ),
-  ).filter(visible);
+  // 穿透 open Shadow DOM 查询，兼容 Web Components 登录页。
+  const queryAllDeep = <T extends Element>(root: ParentNode, selector: string, depth = 0): T[] => {
+    const out = Array.from(root.querySelectorAll<T>(selector));
+    if (depth >= 4) return out;
+    for (const el of root.querySelectorAll('*')) {
+      if ((el as HTMLElement).shadowRoot) {
+        out.push(...queryAllDeep<T>((el as HTMLElement).shadowRoot!, selector, depth + 1));
+      }
+    }
+    return out;
+  };
+
+  // 无 <form> 标签时向上寻找最近的逻辑登录容器，避免退化到整个 document 把页头语言下拉/全局搜索框卷入。
+  const logicalFormScope = (anchor: HTMLElement): ParentNode => {
+    if ((anchor as HTMLInputElement).form) return (anchor as HTMLInputElement).form!;
+    const dialog = anchor.closest('[role="dialog"], dialog, .modal, .el-dialog, .ant-modal, .arco-modal');
+    let cur: HTMLElement | null = anchor.parentElement;
+    let best: HTMLElement | null = null;
+    for (let i = 0; i < 8 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+      const inputs = Array.from(cur.querySelectorAll('input:not([type="hidden"]), select, textarea')).filter(visible);
+      if (inputs.length > 9) break;
+      const hasAction = Boolean(
+        cur.querySelector('button, input[type="submit"], input[type="button"], [role="button"], a'),
+      );
+      if (inputs.length >= 2 || (inputs.length >= 1 && hasAction)) {
+        best = cur;
+        if (/login|signin|sign-in|auth|form|card|box|panel/i.test(`${cur.className} ${cur.id}`)) break;
+      }
+      if (cur === dialog) break;
+      cur = cur.parentElement;
+    }
+    return best ?? dialog ?? document;
+  };
+
+  const nonUserSecretRe =
+    /(api[\s_.-]?key|secret[\s_.-]?key|access[\s_.-]?key|app[\s_.-]?secret|client[\s_.-]?secret|private[\s_.-]?key|webhook|access[\s_.-]?token|refresh[\s_.-]?token|bot[\s_.-]?token|smtp|redis|mysql|postgres|pgsql|mongo|jdbc|datasource|db[\s_.-]?pass|oss|minio|s3[\s_.-]?secret|cos[\s_.-]?secret|qiniu|ftp|sftp|ssh|proxy[\s_.-]?pass|keystore|cert[\s_.-]?pass|pay[\s_.-]?key|merchant[\s_.-]?key|接口密钥|访问密钥|应用密钥|私钥|令牌|数据库密码|连接密码|服务密码|代理密码|加密密钥|签名密钥|证书密码|支付密钥|商户密钥)/i;
+
+  const rawPwFields = queryAllDeep<HTMLInputElement>(
+    document,
+    'input[type="password"]:not([disabled]):not([readonly])',
+  ).filter((el) => visible(el) && !nonUserSecretRe.test(fieldText(el)));
+
+  // 兼容点了「显示密码（小眼睛）」被切成 type="text" 的密码框。
+  const revealedPwFields =
+    rawPwFields.length > 0
+      ? []
+      : queryAllDeep<HTMLInputElement>(
+          document,
+          'input[type="text"]:not([disabled]):not([readonly]), input:not([type]):not([disabled]):not([readonly])',
+        ).filter((el) => {
+          if (!visible(el)) return false;
+          const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+          if (ac === 'current-password' || ac === 'new-password') return true;
+          const meta = `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') || ''}`;
+          const inPwWrapper = Boolean(
+            el.closest('.ant-input-password, .n-input--password, [class*="password-input"], [class*="input-password"]'),
+          );
+          return (inPwWrapper || /^(?:login[_-]?)?(?:pass(?:word|wd)?|pwd)$/i.test(el.name || el.id)) && !nonUserSecretRe.test(meta);
+        });
+
+  const pwFields = rawPwFields.length > 0 ? rawPwFields : revealedPwFields;
   const pw = pwFields[0];
   if (!pw) {
     // 「先账号后密码」两级登录页第一步：本页没有密码框，但有账号框时，先填账号，
@@ -518,14 +574,18 @@ export function fillCredentialsInPage(
     if (itemLabel) parts.push(itemLabel.textContent ?? '');
     return parts.join(' ').toLowerCase();
   };
-  const isTenantField = (el: HTMLElement): boolean => tenantRe.test(tenantFieldText(el));
+  const langControlRe =
+    /(?:^|[\s_.:-])(?:lang|locale|language|i18n|theme|timezone)(?:$|[\s_.:-])|语言|简体|繁體|english|日本語/i;
+  const isLangControl = (el: HTMLElement): boolean =>
+    langControlRe.test(`${tenantFieldText(el)} ${(el.textContent ?? '').slice(0, 60)}`);
+  const isTenantField = (el: HTMLElement): boolean =>
+    !isLangControl(el) && tenantRe.test(tenantFieldText(el));
 
-  const scope = pw.form ?? document;
-  const allCandidates = Array.from(
-    scope.querySelectorAll<HTMLInputElement>(
-      'input[type="text"], input[type="email"], input[type="tel"], input:not([type])',
-    ),
-  ).filter((el) => el.type !== 'password' && visible(el));
+  const scope = logicalFormScope(pw);
+  const allCandidates = queryAllDeep<HTMLInputElement>(
+    scope,
+    'input[type="text"], input[type="email"], input[type="tel"], input:not([type])',
+  ).filter((el) => el !== pw && el.type !== 'password' && visible(el) && !el.disabled && !el.readOnly);
 
   const customSelectControls = (): HTMLElement[] => {
     const seen = new Set<HTMLElement>();
@@ -557,7 +617,7 @@ export function fillCredentialsInPage(
     ...customSelectControls(),
   ].filter(
     (el, index, all) =>
-      all.indexOf(el) === index && visible(el) && beforePassword(el),
+      all.indexOf(el) === index && visible(el) && beforePassword(el) && !isLangControl(el),
   );
   const fallbackTenantControl = fallbackDropdowns.length === 1 ? fallbackDropdowns[0]! : null;
   const tenantControl: HTMLElement | null =
@@ -692,7 +752,7 @@ export function fillCredentialsInPage(
               'input[type="password"]:not([disabled]):not([readonly])',
             ),
           ).filter(visible)[0] ?? pw;
-      const formScope = currentPw.form ?? document;
+      const formScope = logicalFormScope(currentPw);
       const currentUser = userField?.isConnected ? userField : null;
       const delayedVerification = Array.from(
         formScope.querySelectorAll<HTMLInputElement>('input:not([disabled]):not([readonly])'),
@@ -774,9 +834,12 @@ export function fillUsernameInPage(username: string, submit = false): FillResult
       el.placeholder,
       el.getAttribute('aria-label') ?? '',
       el.getAttribute('data-testid') ?? '',
+      el.closest('label')?.textContent ?? '',
     ]
       .join(' ')
       .toLowerCase();
+
+  const nonLoginRe = /(search|query|keyword|filter|验证码|验证|code|otp|totp|tenant|租户|企业|公司|单位|机构|组织|域名|domain|realm)/i;
 
   const score = (el: HTMLInputElement): number => {
     const text = textOf(el);
@@ -784,15 +847,18 @@ export function fillUsernameInPage(username: string, submit = false): FillResult
     if (document.activeElement === el) n += 8;
     if (el.autocomplete === 'username' || el.autocomplete === 'email') n += 10;
     if (el.type === 'email') n += 6;
-    if (/(user|username|email|account|login|phone|mobile|apple.?id|账号|账户|邮箱|邮件|手机|电话|用户名)/i.test(text)) n += 6;
-    if (/(search|query|keyword|验证码|验证|code|otp|totp)/i.test(text)) n -= 8;
+    if (/(user|username|email|account|login|phone|mobile|apple.?id|staff|emp|uid|member|账号|账户|邮箱|邮件|手机|电话|用户名|工号|学号|员工号)/i.test(text)) n += 6;
+    if (nonLoginRe.test(text)) n -= 8;
     return n;
   };
 
-  const target = fields
-    .map((el) => ({ el, score: score(el) }))
-    .filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score)[0]?.el;
+  const nonNoiseFields = fields.filter((el) => !nonLoginRe.test(textOf(el)));
+  const target =
+    fields
+      .map((el) => ({ el, score: score(el) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)[0]?.el ??
+    (nonNoiseFields.length === 1 ? nonNoiseFields[0] : undefined);
 
   if (!target) return { ok: false, reason: '页面上没找到用户名输入框' };
   setValue(target, value);
@@ -915,12 +981,16 @@ export function fillTotpInPage(code: string, submit = false): FillResult {
       .join(' ')
       .toLowerCase();
 
+  const bizCodeExcludeRe =
+    /(invite|referr|promo|coupon|discount|gift|redeem|activation|serial|zip|postal|country|barcode|qrcode|org[_-]?code|dept[_-]?code|role[_-]?code|menu[_-]?code|dict[_-]?code|area[_-]?code|stock[_-]?code|邀请|推荐|优惠|折扣|兑换|激活|序列|卡密|区号|邮编|提取码|访问码|条码|二维码|图形验证|图片验证|算式|编码|编号|代码)/i;
+
   const score = (el: HTMLInputElement): number => {
     const text = textOf(el);
+    if (bizCodeExcludeRe.test(text)) return -10;
     let n = 0;
     if (el.autocomplete === 'one-time-code') n += 10;
     if (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'number') n += 3;
-    if (/(otp|totp|mfa|2fa|code|token|verify|verification|auth|验证码|验证|动态码)/i.test(text)) n += 6;
+    if (/(otp|totp|mfa|2fa|code|token|verify|verification|auth|验证码|验证|动态码|动态口令)/i.test(text)) n += 6;
     if ((el.maxLength > 0 && el.maxLength <= 10) || (el.size > 0 && el.size <= 10)) n += 1;
     return n;
   };

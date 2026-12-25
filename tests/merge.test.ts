@@ -422,4 +422,57 @@ describe('mergeVaultData', () => {
     const m2 = mergeVaultData(configured, cleared, NOW);
     expect(m2.settings.syncTargets).toEqual([]);
   });
+
+  it('多设备同步保留各自配置的 AI 翻译渠道密钥（如设备 A 配 DeepSeek、设备 B 配 Claude/自定义 AI）', () => {
+    const deviceA = vault([]);
+    deviceA.settings = {
+      ...deviceA.settings,
+      updatedAt: 100,
+      translate: {
+        enabled: true,
+        provider: 'deepseek',
+        displayMode: 'bilingual',
+        providers: {
+          deepseek: { apiKey: 'sk-ds-device-a', model: 'deepseek-chat' },
+          'custom-openai': {
+            apiKey: 'sk-newapi-a',
+            apiBase: 'https://newapi.corp.test/v1',
+            model: 'gpt-4o-mini',
+          },
+        },
+      },
+    };
+
+    // 场景 1：设备 B 后来只改了深色主题，从未进入翻译设置 -> 完整保留设备 A 的 AI 渠道
+    const deviceBThemeOnly = vault([]);
+    deviceBThemeOnly.settings = { ...deviceBThemeOnly.settings, updatedAt: 200, theme: 'dark' };
+    const m1 = mergeVaultData(deviceA, deviceBThemeOnly, NOW);
+    expect(m1.settings.theme).toBe('dark');
+    expect(m1.settings.translate?.provider).toBe('deepseek');
+    expect(m1.settings.translate?.providers?.deepseek?.apiKey).toBe('sk-ds-device-a');
+    expect(m1.settings.translate?.providers?.['custom-openai']?.apiBase).toBe(
+      'https://newapi.corp.test/v1',
+    );
+
+    // 场景 2：设备 B 并发配置了 Claude 渠道并切到替换模式 -> 激活渠道取较新的设备 B，同时保留设备 A 的 DeepSeek 与自定义 AI 密钥
+    const deviceBClaude = vault([]);
+    deviceBClaude.settings = {
+      ...deviceBClaude.settings,
+      updatedAt: 300,
+      translate: {
+        enabled: true,
+        provider: 'anthropic',
+        displayMode: 'replace',
+        providers: {
+          anthropic: { apiKey: 'sk-ant-device-b', model: 'claude-3-5-haiku-latest' },
+        },
+      },
+    };
+    const m2 = mergeVaultData(deviceA, deviceBClaude, NOW);
+    expect(m2.settings.translate?.provider).toBe('anthropic');
+    expect(m2.settings.translate?.displayMode).toBe('replace');
+    expect(m2.settings.translate?.providers?.anthropic?.apiKey).toBe('sk-ant-device-b');
+    expect(m2.settings.translate?.providers?.deepseek?.apiKey).toBe('sk-ds-device-a');
+    expect(m2.settings.translate?.providers?.['custom-openai']?.apiKey).toBe('sk-newapi-a');
+  });
 });

@@ -49,6 +49,18 @@ function mirrorActiveToLegacy(data: VaultData): boolean {
     data.settings.dashboard = ws.dashboard;
     changed = true;
   }
+  if (data.apiCollections !== ws.apiCollections) {
+    data.apiCollections = ws.apiCollections;
+    changed = true;
+  }
+  if (data.apiEnvironments !== ws.apiEnvironments) {
+    data.apiEnvironments = ws.apiEnvironments;
+    changed = true;
+  }
+  if (data.apiGlobalVariables !== ws.apiGlobalVariables) {
+    data.apiGlobalVariables = ws.apiGlobalVariables;
+    changed = true;
+  }
   return changed;
 }
 
@@ -67,6 +79,9 @@ export function ensureVaultWorkspaces(data: VaultData, timestamp = Date.now()): 
       data.settings?.dashboard,
       timestamp,
     );
+    if (data.apiCollections) ws.apiCollections = data.apiCollections;
+    if (data.apiEnvironments) ws.apiEnvironments = data.apiEnvironments;
+    if (data.apiGlobalVariables) ws.apiGlobalVariables = data.apiGlobalVariables;
     data.workspaces = [ws];
     data.activeWorkspaceId = ws.id;
     changed = true;
@@ -108,6 +123,8 @@ export function ensureVaultWorkspaces(data: VaultData, timestamp = Date.now()): 
     // ws.updatedAt，若不提升，另一台设备删除该工作区的墓碑会把这里的后续编辑一并吞掉。
     let contentAt = ws.updatedAt ?? 0;
     for (const p of ws.projects) contentAt = Math.max(contentAt, p.updatedAt ?? 0);
+    for (const c of ws.apiCollections ?? []) contentAt = Math.max(contentAt, c.updatedAt ?? 0);
+    for (const e of ws.apiEnvironments ?? []) contentAt = Math.max(contentAt, e.updatedAt ?? 0);
     if (contentAt !== (ws.updatedAt ?? 0)) {
       ws.updatedAt = contentAt;
       changed = true;
@@ -135,6 +152,9 @@ export function prepareWorkspaceDraft(data: VaultData, timestamp = Date.now()): 
 export function commitWorkspaceDraft(data: VaultData, timestamp = Date.now()): boolean {
   const rootProjects = data.projects;
   const rootDashboard = data.settings.dashboard;
+  const rootCollections = data.apiCollections;
+  const rootEnvs = data.apiEnvironments;
+  const rootGlobals = data.apiGlobalVariables;
   // 关键安全点：只把根 projects/dashboard 写回「activeWorkspaceId 精确对应」的工作区。
   // 若 active 指向一个不在列表里的工作区（竞态 / 中间态），绝不能用 activeWorkspaceUnsafe 的
   // fallback（workspaces[0]）来接收根字段——那会用别的工作区的（往往是空的）根覆盖并清空它的
@@ -150,6 +170,21 @@ export function commitWorkspaceDraft(data: VaultData, timestamp = Date.now()): b
   }
   if (target.dashboard !== rootDashboard) {
     target.dashboard = rootDashboard;
+    target.updatedAt = Math.max(target.updatedAt ?? 0, timestamp);
+    changed = true;
+  }
+  if (rootCollections !== undefined && target.apiCollections !== rootCollections) {
+    target.apiCollections = rootCollections;
+    target.updatedAt = Math.max(target.updatedAt ?? 0, timestamp);
+    changed = true;
+  }
+  if (rootEnvs !== undefined && target.apiEnvironments !== rootEnvs) {
+    target.apiEnvironments = rootEnvs;
+    target.updatedAt = Math.max(target.updatedAt ?? 0, timestamp);
+    changed = true;
+  }
+  if (rootGlobals !== undefined && target.apiGlobalVariables !== rootGlobals) {
+    target.apiGlobalVariables = rootGlobals;
     target.updatedAt = Math.max(target.updatedAt ?? 0, timestamp);
     changed = true;
   }
@@ -174,6 +209,9 @@ export function workspaceScopedData(data: VaultData): VaultData {
   return {
     ...data,
     projects: ws.projects,
+    apiCollections: ws.apiCollections,
+    apiEnvironments: ws.apiEnvironments,
+    apiGlobalVariables: ws.apiGlobalVariables,
     settings: {
       ...data.settings,
       dashboard: ws.dashboard,

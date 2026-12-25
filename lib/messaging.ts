@@ -5,6 +5,12 @@
 import { browser } from 'wxt/browser';
 import type { PreflightResult } from './sync-providers/types';
 import type {
+  TranslateDisplayMode,
+  TranslateProviderCredential,
+  TranslateProviderId,
+  TranslatePublicPrefs,
+} from './translate-providers';
+import type {
   AssistSnapshot,
   BioEnrollmentPublic,
   CapturePending,
@@ -166,7 +172,25 @@ export type Msg =
     }
   | { type: 'capture:editSave'; id?: string }
   | { type: 'capture:dismiss'; id?: string }
-  | { type: 'capture:muteReprompt'; id?: string };
+  | { type: 'capture:muteReprompt'; id?: string }
+  | { type: 'capture:cancelCandidate' }
+  // 沉浸式网页与输入框翻译
+  | { type: 'translate:prefs' }
+  | { type: 'translate:batch'; texts: string[]; sourceLang?: string; targetLang?: string }
+  | { type: 'translate:muteOrigin'; muted?: boolean }
+  | {
+      type: 'translate:test';
+      text: string;
+      targetLang?: string;
+      provider: TranslateProviderId;
+      credential?: TranslateProviderCredential;
+    }
+  | {
+      type: 'translate:tabCmd';
+      tabId?: number;
+      action: 'toggle' | 'bilingual' | 'replace' | 'restore';
+      displayMode?: TranslateDisplayMode;
+    };
 
 export interface ExportResult {
   filename: string;
@@ -324,4 +348,21 @@ export const api = {
   ) => send<void>({ type: 'capture:save', id, accountId, ...edits }),
   captureEditSave: (id?: string) => send<void>({ type: 'capture:editSave', id }),
   captureDismiss: (id?: string) => send<void>({ type: 'capture:dismiss', id }),
+
+  // 沉浸式翻译
+  translatePrefs: () => send<TranslatePublicPrefs>({ type: 'translate:prefs' }),
+  translateTest: (arg: {
+    text: string;
+    targetLang?: string;
+    provider: TranslateProviderId;
+    credential?: TranslateProviderCredential;
+  }) =>
+    send<{ translation: string; provider: TranslateProviderId; timeMs: number }>({
+      type: 'translate:test',
+      ...arg,
+    }),
+  translateTabCmd: (
+    action: 'toggle' | 'bilingual' | 'replace' | 'restore',
+    tabId?: number,
+  ) => send<{ ok: boolean }>({ type: 'translate:tabCmd', action, tabId }),
 };

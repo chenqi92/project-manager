@@ -104,7 +104,14 @@ async function sendMsg<T = unknown>(msg: Record<string, unknown>, sender?: unkno
   return res.data as T;
 }
 
-const cleanSignals = {
+const cleanSignals: {
+  visiblePasswordFields: number;
+  filledPasswordFields: number;
+  visibleOtpFields: number;
+  successHint: boolean;
+  hasLoginError?: boolean;
+  totp: string;
+} = {
   visiblePasswordFields: 0,
   filledPasswordFields: 0,
   visibleOtpFields: 0,
@@ -678,5 +685,46 @@ describe('登录捕获：已存网站识别与防重复保存', () => {
     });
     await sendMsg({ type: 'vault:lock' });
     expect(sessionStore.has('recentAutoFills')).toBe(false);
+  });
+});
+
+describe('防误报与锁定态站点识别', () => {
+  it('锁定状态下仅已保存账号的站点返回 hasSavedSite=true，陌生站点返回 false', async () => {
+    await setupVault({ username: 'admin', password: 'pw' });
+    await sendMsg({ type: 'vault:lock' });
+
+    const knownSnap = await sendMsg<{ locked: boolean; hasSavedSite?: boolean }>(
+      { type: 'assist:matches', url: LOGIN_URL },
+      pageSender(LOGIN_URL),
+    );
+    expect(knownSnap.locked).toBe(true);
+    expect(knownSnap.hasSavedSite).toBe(true);
+
+    const unknownUrl = 'https://stranger.example.org/login';
+    const unknownSnap = await sendMsg<{ locked: boolean; hasSavedSite?: boolean }>(
+      { type: 'assist:matches', url: unknownUrl },
+      senderFor(unknownUrl, 12),
+    );
+    expect(unknownSnap.locked).toBe(true);
+    expect(unknownSnap.hasSavedSite).toBe(false);
+  });
+
+  it('页面检测到明确登录错误提示时不误弹保存框，关闭弹窗取消候选后不误弹保存框', async () => {
+    await setupVault();
+
+    await candidate('wrong-pw', 'admin');
+    now += 3_000;
+    expect(
+      await successCheck(`${ORIGIN}/login-error`, {
+        ...cleanSignals,
+        hasLoginError: true,
+      }),
+    ).toBeNull();
+
+    // 用户重新输入一半点关闭弹窗 -> 取消候选
+    await candidate('half-pw', 'admin');
+    await sendMsg({ type: 'capture:cancelCandidate' }, pageSender(LOGIN_URL));
+    now += 3_000;
+    expect(await successCheck(HOME_URL)).toBeNull();
   });
 });

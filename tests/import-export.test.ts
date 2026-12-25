@@ -251,6 +251,32 @@ describe('导入合并', () => {
     expect(imported).toBe(1);
     expect(data.projects[0]!.environments.map((e) => e.kind)).toEqual(['dev', 'prod']);
   });
+
+  it('加密备份导出与 merge 模式导入会完整保留并合并 AI 翻译渠道配置', async () => {
+    const source = emptyVaultData();
+    source.projects.push(projectWithLogin('网关项目', 'admin'));
+    source.settings.translate = {
+      enabled: true,
+      provider: 'gemini',
+      displayMode: 'bilingual',
+      providers: {
+        gemini: { apiKey: 'AIza-backup-secret', model: 'gemini-2.5-flash' },
+      },
+    };
+
+    const exported = await buildExport(source, 'encrypted', 'backup-pw-123');
+    expect(exported.content).not.toContain('AIza-backup-secret');
+
+    const parsed = await parseImport('encrypted', exported.content, 'backup-pw-123');
+    const localTarget = emptyVaultData();
+    const { data: merged } = mergeVaults(localTarget, parsed, 'merge');
+
+    expect(merged.settings.translate?.provider).toBe('gemini');
+    expect(merged.settings.translate?.providers?.gemini).toEqual({
+      apiKey: 'AIza-backup-secret',
+      model: 'gemini-2.5-flash',
+    });
+  });
 });
 
 describe('CSV 导出', () => {

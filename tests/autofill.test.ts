@@ -786,4 +786,19 @@ describe('fillTotpInPage', () => {
     document.body.innerHTML = `<form><input type="text" name="search" /></form>`;
     expect(fillTotpInPage('123456').ok).toBe(false);
   });
+
+  it('无 form 包裹的登录框不受页面顶栏语言下拉干扰，且能填充小眼睛切为明文的密码框', () => {
+    document.body.innerHTML = `
+      <header>
+        <select name="lang"><option value="zh-CN" selected>简体中文</option></select>
+      </header>
+      <div class="login-card">
+        <input type="text" name="account" />
+        <input type="text" name="password" autocomplete="current-password" />
+      </div>`;
+    const r = fillCredentialsInPage('chenqi', 's3cret', false);
+    expect(r.ok).toBe(true);
+    expect((document.querySelector('input[name="account"]') as HTMLInputElement).value).toBe('chenqi');
+    expect((document.querySelector('input[name="password"]') as HTMLInputElement).value).toBe('s3cret');
+  });
 });
