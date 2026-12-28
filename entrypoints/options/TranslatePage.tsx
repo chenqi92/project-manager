@@ -341,6 +341,13 @@ export function TranslatePage({
               />
             </SettingsRow>
 
+            <SettingsRow title="图片悬浮翻译按钮">
+              <Toggle
+                checked={tr.imageTranslate}
+                onChange={(v) => void updateTranslate((t) => void (t.imageTranslate = v))}
+              />
+            </SettingsRow>
+
             {tr.mutedOrigins.length > 0 && (
               <SettingsRow title="已隐藏胶囊的网站">
                 <div className="flex max-w-[260px] flex-wrap justify-end gap-1.5">

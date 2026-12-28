@@ -454,7 +454,7 @@ export default function App() {
 
   if (!status || status.locked) {
     return (
-      <div className="w-[380px]">
+      <div className="max-h-[596px] w-[380px] overflow-y-auto">
         <LockScreen
           compact
           initialized={status?.initialized ?? false}
@@ -472,9 +472,9 @@ export default function App() {
   }
 
   return (
-    <div className="relative flex w-[380px] flex-col bg-gray-50">
+    <div className="relative flex max-h-[596px] w-[380px] flex-col overflow-hidden bg-gray-50">
       {/* header */}
-      <div className="flex items-center gap-2.5 border-b border-gray-200 bg-surface px-4 py-2.5">
+      <div className="flex shrink-0 items-center gap-2.5 border-b border-gray-200 bg-surface px-4 py-2.5">
         <span className="flex h-6 w-6 items-center justify-center rounded-[7px] bg-brand-600 text-white">
           <ShieldCheck size={14} />
         </span>
@@ -536,7 +536,7 @@ export default function App() {
       </div>
 
       {pending && (
-        <div className="border-b border-amber-200 bg-amber-50 px-3 py-2.5 text-xs">
+        <div className="shrink-0 border-b border-amber-200 bg-amber-50 px-3 py-2.5 text-xs">
           <div className="mb-1.5 text-amber-800">
             检测到在 <b>{hostOf(pending.origin)}</b>{' '}
             {pending.authProvider ? `使用 ${pending.authProvider} 的第三方登录` : '的登录/注册'}
@@ -628,7 +628,7 @@ export default function App() {
       )}
 
       {tab?.url && looksLikeSwaggerDocPage(tab.url, tab.title) && (
-        <div className="flex items-center justify-between gap-2 border-b border-brand-200 bg-pribg/70 px-3 py-2 text-xs">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-brand-200 bg-pribg/70 px-3 py-2 text-xs">
           <span className="truncate font-semibold text-prid">检测到接口文档页</span>
           <Button
             className="h-7 shrink-0 px-2.5 py-0 text-xs"
@@ -646,7 +646,7 @@ export default function App() {
       )}
 
       {/* search */}
-      <div className="border-b border-gray-200 bg-surface px-3 py-2">
+      <div className="shrink-0 border-b border-gray-200 bg-surface px-3 py-2">
         <div className="relative">
           <Search
             size={15}
@@ -662,7 +662,7 @@ export default function App() {
         </div>
       </div>
 
-      <div className="max-h-[320px] overflow-y-auto overscroll-contain p-3 [scrollbar-gutter:stable]">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 [scrollbar-gutter:stable] [scrollbar-width:thin]">
         {query.trim() ? (
           <Section
             title={`搜索结果（${rawResults.length}${hiddenResultCount ? `，显示前 ${POPUP_RESULT_LIMIT}` : ''}）`}

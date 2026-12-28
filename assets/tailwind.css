@@ -113,6 +113,14 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Popup 窗口固定在 Chrome 600px 上限内，杜绝浏览器外层窗口滚动条与内部滚动条重叠 */
+html[data-pem-popup],
+html[data-pem-popup] body,
+html[data-pem-popup] #root {
+  max-height: 596px;
+  overflow: hidden;
+}
+
 html.dark {
   color-scheme: dark;
 }

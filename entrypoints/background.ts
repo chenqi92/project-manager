@@ -33,6 +33,7 @@ import {
 import { synologyLogin } from '@/lib/sync-providers/synology';
 import {
   toTranslatePublicPrefs,
+  translateImage,
   translateTexts,
   type TranslatePublicPrefs,
 } from '@/lib/translate-providers';
@@ -150,34 +151,47 @@ export default defineBackground(() => {
     });
   });
 
-  // 右键菜单：在任意页面/链接上保存到保险箱，或触发沉浸式网页/划词翻译。
+  // 右键菜单：在任意页面/链接/选区/图片上保存到保险箱或触发翻译（安装及 SW 启动时幂等注册）。
+  const setupContextMenus = () => {
+    try {
+      if (!browser.contextMenus?.create) return;
+      const createAll = () => {
+        const items: Parameters<typeof browser.contextMenus.create>[0][] = [
+          { id: 'save-to-vault', title: '保存到项目环境管家', contexts: ['page', 'link'] },
+          { id: 'translate-page-bilingual', title: '沉浸式双语翻译当前页', contexts: ['page'] },
+          { id: 'translate-page-replace', title: '沉浸式替换原文翻译当前页', contexts: ['page'] },
+          { id: 'translate-selection', title: '翻译选中文本', contexts: ['selection'] },
+          { id: 'translate-image', title: '翻译此图片', contexts: ['image'] },
+        ];
+        for (const item of items) {
+          try {
+            browser.contextMenus.create(item, () => {
+              void (globalThis as { chrome?: { runtime?: { lastError?: unknown } } }).chrome?.runtime?.lastError;
+            });
+          } catch {
+            // ignore duplicate menu item error
+          }
+        }
+      };
+      if (typeof browser.contextMenus.removeAll === 'function') {
+        Promise.resolve(browser.contextMenus.removeAll()).then(createAll, createAll);
+      } else {
+        createAll();
+      }
+    } catch {
+      // ignore in mocked environments
+    }
+  };
+
   browser.runtime.onInstalled.addListener((details) => {
-    browser.contextMenus.create({
-      id: 'save-to-vault',
-      title: '保存到项目环境管家',
-      contexts: ['page', 'link'],
-    });
-    browser.contextMenus.create({
-      id: 'translate-page-bilingual',
-      title: '沉浸式双语翻译当前页',
-      contexts: ['page'],
-    });
-    browser.contextMenus.create({
-      id: 'translate-page-replace',
-      title: '沉浸式替换原文翻译当前页',
-      contexts: ['page'],
-    });
-    browser.contextMenus.create({
-      id: 'translate-selection',
-      title: '翻译选中文本',
-      contexts: ['selection'],
-    });
+    setupContextMenus();
     if (details.reason === 'install') {
       browser.tabs
         .create({ url: browser.runtime.getURL('/options.html?welcome=1') })
         .catch(() => browser.runtime.openOptionsPage());
     }
   });
+  setupContextMenus();
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === 'translate-page-bilingual') {
       void triggerTabTranslate(tab?.id, 'bilingual');
@@ -189,6 +203,10 @@ export default defineBackground(() => {
     }
     if (info.menuItemId === 'translate-selection') {
       void triggerTabTranslate(tab?.id, 'selection', info.selectionText);
+      return;
+    }
+    if (info.menuItemId === 'translate-image') {
+      void triggerTabTranslate(tab?.id, 'image', info.srcUrl);
       return;
     }
     const url = info.linkUrl || info.pageUrl || tab?.url || '';
@@ -400,7 +418,7 @@ async function fillActiveTab(): Promise<void> {
 }
 
 /** 消息发送方的最小结构（来自 chrome.runtime.MessageSender）。 */
-type MsgSender = { url?: string; origin?: string; tab?: { id?: number } };
+type MsgSender = { url?: string; origin?: string; tab?: { id?: number; windowId?: number } };
 
 async function handle(msg: Msg, sender?: MsgSender): Promise<MsgResponse<unknown>> {
   // 来源校验：网页内容脚本只允许走捕获/助手消息；其它特权消息只接受扩展自身页面
@@ -425,6 +443,7 @@ async function handle(msg: Msg, sender?: MsgSender): Promise<MsgResponse<unknown
     msg.type === 'assist:fillTotp' ||
     msg.type === 'translate:prefs' ||
     msg.type === 'translate:batch' ||
+    msg.type === 'translate:image' ||
     msg.type === 'translate:muteOrigin';
   if ((senderUrl.startsWith('http://') || senderUrl.startsWith('https://')) && !pageMessage) {
     return { ok: false, error: '来源不可信' };
@@ -930,6 +949,21 @@ async function route(msg: Msg, sender?: MsgSender): Promise<unknown> {
         settings,
       );
     }
+    case 'translate:image': {
+      await ensureRestored();
+      const settings = cachedData?.settings.translate ?? (await readMirroredTranslateSettings());
+      const acquired = await acquireImageForTranslate(msg, sender);
+      return translateImage(
+        {
+          dataUrl: acquired.dataUrl,
+          width: acquired.width,
+          height: acquired.height,
+          targetLang: msg.targetLang,
+          vaultLocked: !dek || !cachedData,
+        },
+        settings,
+      );
+    }
     case 'translate:muteOrigin': {
       const trusted = senderOrigin(sender);
       if (!trusted) return;
@@ -956,7 +990,7 @@ async function route(msg: Msg, sender?: MsgSender): Promise<unknown> {
       };
     }
     case 'translate:tabCmd': {
-      await triggerTabTranslate(msg.tabId, msg.action);
+      await triggerTabTranslate(msg.tabId, msg.action, msg.text);
       return { ok: true };
     }
   }
@@ -1877,6 +1911,7 @@ async function readMirroredTranslateSettings() {
     inputTrigger: p.inputTrigger,
     floatingBall: p.floatingBall,
     selectionTranslate: p.selectionTranslate,
+    imageTranslate: p.imageTranslate,
     fallbackFreeWhenLocked: p.fallbackFreeWhenLocked,
     mutedOrigins: p.mutedOrigins,
   };
@@ -1903,11 +1938,108 @@ async function muteTranslateOrigin(origin: string, muted: boolean): Promise<void
   });
 }
 
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const mime = blob.type || 'image/jpeg';
+  return `data:${mime};base64,${toB64(bytes)}`;
+}
+
+async function encodeBitmapToJpeg(
+  bitmap: ImageBitmap,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  maxDim = 1400,
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const scale = Math.min(1, maxDim / Math.max(1, sw, sh));
+  const outW = Math.max(1, Math.round(sw * scale));
+  const outH = Math.max(1, Math.round(sh * scale));
+  const canvas = new OffscreenCanvas(outW, outH);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法初始化离屏画布');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outW, outH);
+  const jpegBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
+  return { dataUrl: await blobToDataUrl(jpegBlob), width: outW, height: outH };
+}
+
+async function acquireImageForTranslate(
+  msg: {
+    dataUrl?: string;
+    imageUrl?: string;
+    width?: number;
+    height?: number;
+    cropRect?: { x: number; y: number; width: number; height: number; dpr?: number };
+  },
+  sender?: MsgSender,
+): Promise<{ dataUrl: string; width?: number; height?: number }> {
+  // 1. 内容脚本已提供干净的 dataUrl（同源/CORS 允许图片）
+  if (msg.dataUrl && msg.dataUrl.startsWith('data:image/')) {
+    return { dataUrl: msg.dataUrl, width: msg.width, height: msg.height };
+  }
+
+  // 2. 后台 SW 直接拉取远程图片并用 OffscreenCanvas 缩放到 OCR/视觉模型最佳尺寸
+  if (msg.imageUrl && /^https?:\/\//i.test(msg.imageUrl)) {
+    try {
+      const r = await fetch(msg.imageUrl, { signal: AbortSignal.timeout(15_000) });
+      if (r.ok) {
+        const blob = await r.blob();
+        if (blob.size > 0 && blob.type.startsWith('image/')) {
+          if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function') {
+            const bmp = await createImageBitmap(blob);
+            try {
+              return await encodeBitmapToJpeg(bmp, 0, 0, bmp.width, bmp.height);
+            } finally {
+              bmp.close();
+            }
+          }
+          return { dataUrl: await blobToDataUrl(blob), width: msg.width, height: msg.height };
+        }
+      }
+    } catch {
+      // 跨域鉴权或私仓签名失败时回退到可见标签页裁切截图
+    }
+  }
+
+  // 3. 兜底：对当前可见标签页截图并按元素坐标精准裁切（100% 穿透跨域/鉴权/Blob 限制）
+  if (msg.cropRect && msg.cropRect.width > 10 && msg.cropRect.height > 10) {
+    const winId = sender?.tab?.windowId;
+    const screenshotUrl = await browser.tabs.captureVisibleTab(winId as number, {
+      format: 'jpeg',
+      quality: 92,
+    });
+    if (screenshotUrl && typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function') {
+      const shotBlob = await (await fetch(screenshotUrl)).blob();
+      const bmp = await createImageBitmap(shotBlob);
+      try {
+        const dpr = Math.max(1, Number(msg.cropRect.dpr || 1));
+        const sx = Math.max(0, Math.min(bmp.width - 1, Math.round(msg.cropRect.x * dpr)));
+        const sy = Math.max(0, Math.min(bmp.height - 1, Math.round(msg.cropRect.y * dpr)));
+        const sw = Math.max(1, Math.min(bmp.width - sx, Math.round(msg.cropRect.width * dpr)));
+        const sh = Math.max(1, Math.min(bmp.height - sy, Math.round(msg.cropRect.height * dpr)));
+        return await encodeBitmapToJpeg(bmp, sx, sy, sw, sh);
+      } finally {
+        bmp.close();
+      }
+    }
+  }
+
+  throw new Error('无法读取该图片内容，请确认图片已加载完成或已授予该站点访问权限');
+}
+
 async function registerImmersiveTranslate(data: VaultData, granted: string[]): Promise<void> {
   try {
     if (typeof browser.scripting.getRegisteredContentScripts !== 'function') return;
+    const tr = data.settings.translate;
+    const shouldRegister =
+      tr?.enabled === true ||
+      tr?.selectionTranslate !== false ||
+      tr?.imageTranslate !== false ||
+      (tr?.inputTrigger !== undefined && tr.inputTrigger !== 'off');
     const origins: string[] = [];
-    if (data.settings.translate?.enabled === true) {
+    if (shouldRegister) {
       if (hasOriginPermission('https://*/*', granted)) origins.push('https://*/*');
       if (hasOriginPermission('http://*/*', granted)) origins.push('http://*/*');
     }
@@ -1939,7 +2071,7 @@ async function registerImmersiveTranslate(data: VaultData, granted: string[]): P
 
 async function triggerTabTranslate(
   explicitTabId: number | undefined,
-  action: 'toggle' | 'bilingual' | 'replace' | 'restore' | 'selection',
+  action: 'toggle' | 'bilingual' | 'replace' | 'restore' | 'selection' | 'image',
   selectionText?: string,
 ): Promise<void> {
   let tabId = explicitTabId;

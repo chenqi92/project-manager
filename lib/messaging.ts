@@ -6,6 +6,7 @@ import { browser } from 'wxt/browser';
 import type { PreflightResult } from './sync-providers/types';
 import type {
   TranslateDisplayMode,
+  TranslateImageResult,
   TranslateProviderCredential,
   TranslateProviderId,
   TranslatePublicPrefs,
@@ -177,6 +178,15 @@ export type Msg =
   // 沉浸式网页与输入框翻译
   | { type: 'translate:prefs' }
   | { type: 'translate:batch'; texts: string[]; sourceLang?: string; targetLang?: string }
+  | {
+      type: 'translate:image';
+      dataUrl?: string;
+      imageUrl?: string;
+      width?: number;
+      height?: number;
+      cropRect?: { x: number; y: number; width: number; height: number; dpr?: number };
+      targetLang?: string;
+    }
   | { type: 'translate:muteOrigin'; muted?: boolean }
   | {
       type: 'translate:test';
@@ -188,8 +198,9 @@ export type Msg =
   | {
       type: 'translate:tabCmd';
       tabId?: number;
-      action: 'toggle' | 'bilingual' | 'replace' | 'restore';
+      action: 'toggle' | 'bilingual' | 'replace' | 'restore' | 'selection' | 'image';
       displayMode?: TranslateDisplayMode;
+      text?: string;
     };
 
 export interface ExportResult {
@@ -362,7 +373,16 @@ export const api = {
       ...arg,
     }),
   translateTabCmd: (
-    action: 'toggle' | 'bilingual' | 'replace' | 'restore',
+    action: 'toggle' | 'bilingual' | 'replace' | 'restore' | 'selection' | 'image',
     tabId?: number,
-  ) => send<{ ok: boolean }>({ type: 'translate:tabCmd', action, tabId }),
+    text?: string,
+  ) => send<{ ok: boolean }>({ type: 'translate:tabCmd', action, tabId, text }),
+  translateImage: (arg: {
+    dataUrl?: string;
+    imageUrl?: string;
+    width?: number;
+    height?: number;
+    cropRect?: { x: number; y: number; width: number; height: number; dpr?: number };
+    targetLang?: string;
+  }) => send<TranslateImageResult>({ type: 'translate:image', ...arg }),
 };

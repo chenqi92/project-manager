@@ -72,8 +72,10 @@ export interface TranslateSettings {
   inputTrigger?: TranslateInputTrigger;
   /** 是否在页面右侧边缘显示轻量翻译胶囊（默认 true） */
   floatingBall?: boolean;
-  /** 是否开启划词快捷翻译小图标（默认 false，避免阅读干扰，可按需开启） */
+  /** 是否开启划词快捷翻译小图标（默认 true，选中后仅出小图标，点击才译） */
   selectionTranslate?: boolean;
+  /** 是否在网页大图右上角显示「译图」悬浮按钮（默认 true） */
+  imageTranslate?: boolean;
   /** 金库锁定时若当前渠道需解密密钥，是否自动回退到免费 Google 翻译（默认 true） */
   fallbackFreeWhenLocked?: boolean;
   /** 不显示右侧翻译胶囊的域名 origin 列表 */
@@ -96,6 +98,7 @@ export interface TranslatePublicPrefs {
   inputTrigger: TranslateInputTrigger;
   floatingBall: boolean;
   selectionTranslate: boolean;
+  imageTranslate: boolean;
   fallbackFreeWhenLocked: boolean;
   mutedOrigins: string[];
 }
@@ -417,7 +420,8 @@ export function normalizeTranslateSettings(raw?: TranslateSettings): Required<
     foreignLang: raw?.foreignLang ?? 'en',
     inputTrigger: raw?.inputTrigger ?? 'both',
     floatingBall: raw?.floatingBall !== false,
-    selectionTranslate: raw?.selectionTranslate === true,
+    selectionTranslate: raw?.selectionTranslate !== false,
+    imageTranslate: raw?.imageTranslate !== false,
     fallbackFreeWhenLocked: raw?.fallbackFreeWhenLocked !== false,
     mutedOrigins: raw?.mutedOrigins ?? [],
     providers: raw?.providers ?? {},
@@ -440,6 +444,7 @@ export function toTranslatePublicPrefs(raw?: TranslateSettings): TranslatePublic
     inputTrigger: s.inputTrigger,
     floatingBall: s.floatingBall,
     selectionTranslate: s.selectionTranslate,
+    imageTranslate: s.imageTranslate,
     fallbackFreeWhenLocked: s.fallbackFreeWhenLocked,
     mutedOrigins: s.mutedOrigins,
   };
@@ -646,13 +651,36 @@ export async function translateTexts(
 
   for (let k = 0; k < pendingIndices.length; k++) {
     const idx = pendingIndices[k]!;
-    const out = (translated[k] ?? pendingTexts[k] ?? '').trim();
+    const orig = pendingTexts[k] ?? '';
+    const out = (translated[k] ?? orig).trim();
     results[idx] = out;
-    const cacheKey = `${providerId}|${modelKey}|${sourceLang}|${targetLang}|${pendingTexts[k]}`;
-    if (out) setCached(cacheKey, out);
+    const cacheKey = `${providerId}|${modelKey}|${sourceLang}|${targetLang}|${orig}`;
+    if (out && !looksLikeUntranslatedEcho(orig, out, targetLang)) {
+      setCached(cacheKey, out);
+    }
   }
 
   return { translations: results, provider: providerId };
+}
+
+/** 判断译文是否疑似被源引擎直接回显原文（例如 sl=auto 误判混排文本为目标语种） */
+export function looksLikeUntranslatedEcho(
+  orig: string,
+  out: string,
+  targetLang: string,
+): boolean {
+  const a = orig.replace(/\s+/g, ' ').trim();
+  const b = out.replace(/\s+/g, ' ').trim();
+  if (!a || a !== b) return false;
+  const tl = targetLang.toLowerCase();
+  if (tl.startsWith('zh')) {
+    // 含至少两个连续英文单词，或含 4 个以上拉丁字母且并非纯版本号/标识符
+    if (/[A-Za-z]{2,}(?:\s+[A-Za-z]{2,})+/.test(a)) return true;
+    if (/[A-Za-z]{4,}/.test(a) && !/^[A-Za-z0-9._:/-]+$/.test(a)) return true;
+    return false;
+  }
+  const detected = detectTextLang(a);
+  return detected !== 'unknown' && !isSameLanguageFamily(detected, targetLang);
 }
 
 // ============================ 各渠道协议适配实现 ============================
@@ -697,6 +725,14 @@ async function dispatchProviderBatch(args: {
 }
 
 // -------------------- 1. Google 免费翻译 --------------------
+function containsTargetScript(text: string, targetLang: string): boolean {
+  const tl = targetLang.toLowerCase();
+  if (tl.startsWith('zh')) return /[\u4e00-\u9fff]/.test(text);
+  if (tl === 'ja') return /[\u3040-\u30ff]/.test(text);
+  if (tl === 'ko') return /[\uac00-\ud7af]/.test(text);
+  return false;
+}
+
 async function translateViaGoogleFree(
   texts: string[],
   sourceLang: string,
@@ -706,21 +742,110 @@ async function translateViaGoogleFree(
   const sl = sourceLang === 'auto' ? 'auto' : toGoogleLang(sourceLang);
   const tl = toGoogleLang(targetLang);
 
-  // 多段用特殊换行分隔符一次请求，若段数被吞则自动降级逐段请求
-  const SEP = '\n\u2063\n';
-  if (texts.length > 1 && texts.join(SEP).length <= 3600) {
-    try {
-      const joined = texts.join(SEP);
-      const single = await fetchGoogleSingle(joined, sl, tl, doFetch);
-      const parts = single.split(/\n?\u2063\n?/);
-      if (parts.length === texts.length) {
-        return parts.map((p) => p.trim());
-      }
-    } catch {
-      // 降级为逐条并发
+  const out = new Array<string>(texts.length).fill('');
+  const pureIndices: number[] = [];
+  const mixedIndices: number[] = [];
+
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i] ?? '';
+    if (sl === 'auto' && containsTargetScript(t, tl)) {
+      mixedIndices.push(i);
+    } else {
+      pureIndices.push(i);
     }
   }
-  return Promise.all(texts.map((t) => fetchGoogleSingle(t, sl, tl, doFetch)));
+
+  const translateSingleWithFallback = async (text: string): Promise<string> => {
+    const first = await fetchGoogleSingle(text, sl, tl, doFetch);
+    if (
+      sl === 'auto' &&
+      looksLikeUntranslatedEcho(text, first.text, tl) &&
+      tl.toLowerCase().startsWith('zh') &&
+      /[A-Za-z]{2,}/.test(text)
+    ) {
+      // 中英混排标题（如 "复现步骤 / Steps to reproduce"）在 sl=auto 下常被 Google 误判为 zh-CN 导致不翻；
+      // 若含 "/" 分隔的中英双语段则只翻译外文段，否则显式指定 sl=en 重试。
+      const slashParts = text.split(/(\s*\/\s*)/);
+      if (slashParts.length >= 3 && slashParts.some((p) => /[\u4e00-\u9fff]/.test(p))) {
+        const rebuilt: string[] = [];
+        for (const seg of slashParts) {
+          if (
+            !/[\u4e00-\u9fff]/.test(seg) &&
+            /[A-Za-z]{2,}/.test(seg) &&
+            seg.trim() !== '/'
+          ) {
+            const sub = await fetchGoogleSingle(seg.trim(), 'en', tl, doFetch).catch(() => ({
+              text: seg.trim(),
+              detectedLang: 'en',
+            }));
+            rebuilt.push(sub.text.trim() || seg);
+          } else {
+            rebuilt.push(seg);
+          }
+        }
+        return rebuilt.join('');
+      }
+      const retry = await fetchGoogleSingle(text, 'en', tl, doFetch).catch(() => first);
+      return retry.text;
+    }
+    return first.text;
+  };
+
+  // 纯外文段落才拼批请求，绝不混入含目标语种字符的段落，防止 Google sl=auto 误判整批跳过
+  const SEP = '\n\u2063\n';
+  if (pureIndices.length > 0) {
+    const pureTexts = pureIndices.map((i) => texts[i]!);
+    let batchOk = false;
+    if (pureTexts.length > 1 && pureTexts.join(SEP).length <= 3200) {
+      try {
+        const single = await fetchGoogleSingle(pureTexts.join(SEP), sl, tl, doFetch);
+        const parts = single.text.split(/\n?\u2063\n?/);
+        const batchPoisoned =
+          sl === 'auto' &&
+          single.detectedLang &&
+          isSameLanguageFamily(single.detectedLang, tl);
+        if (parts.length === pureTexts.length && !batchPoisoned) {
+          batchOk = true;
+          const retryJobs: Promise<void>[] = [];
+          for (let k = 0; k < pureIndices.length; k++) {
+            const origIdx = pureIndices[k]!;
+            const orig = pureTexts[k]!;
+            const cand = (parts[k] ?? '').trim();
+            if (!cand || looksLikeUntranslatedEcho(orig, cand, tl)) {
+              retryJobs.push(
+                translateSingleWithFallback(orig).then((fixed) => {
+                  out[origIdx] = fixed;
+                }),
+              );
+            } else {
+              out[origIdx] = cand;
+            }
+          }
+          if (retryJobs.length > 0) await Promise.all(retryJobs);
+        }
+      } catch {
+        // 降级为逐条并发
+      }
+    }
+    if (!batchOk) {
+      await Promise.all(
+        pureIndices.map(async (origIdx) => {
+          out[origIdx] = await translateSingleWithFallback(texts[origIdx]!);
+        }),
+      );
+    }
+  }
+
+  // 含目标语种字符的混合段落单独翻译，互不干扰
+  if (mixedIndices.length > 0) {
+    await Promise.all(
+      mixedIndices.map(async (origIdx) => {
+        out[origIdx] = await translateSingleWithFallback(texts[origIdx]!);
+      }),
+    );
+  }
+
+  return out;
 }
 
 async function fetchGoogleSingle(
@@ -728,7 +853,7 @@ async function fetchGoogleSingle(
   sl: string,
   tl: string,
   doFetch: typeof fetch,
-): Promise<string> {
+): Promise<{ text: string; detectedLang: string }> {
   const url =
     `https://translate.googleapis.com/translate_a/single?client=gtx` +
     `&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
@@ -738,9 +863,11 @@ async function fetchGoogleSingle(
   if (!Array.isArray(data) || !Array.isArray(data[0])) {
     throw new Error('Google 翻译返回格式异常');
   }
-  return (data[0] as unknown[])
+  const translated = (data[0] as unknown[])
     .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
     .join('');
+  const detectedLang = typeof data[2] === 'string' ? data[2] : '';
+  return { text: translated, detectedLang };
 }
 
 function toGoogleLang(code: string): string {
@@ -1074,31 +1201,79 @@ function buildAiTranslatePrompts(
 
   const baseSys =
     customSystemPrompt?.trim() ||
-    `You are a professional web translator. Translate every item in the input JSON array into ${langDesc}. Keep technical terms, variable names, brand names, and inline numbers accurate and natural. Return ONLY a valid JSON array of strings with the EXACT same length and order as the input array (e.g. ["译文1","译文2"]). Do not merge or skip items, and do not wrap in extra commentary.`;
+    `You are a professional web translator. Translate every item in the input JSON array of {"i": index, "t": text} objects into ${langDesc}. Keep technical terms, variable names, brand names, and inline numbers accurate and natural. Return ONLY a valid JSON array of {"i": index, "t": translatedText} objects preserving EVERY index in order (e.g. [{"i":0,"t":"译文1"},{"i":1,"t":"译文2"}]). Do not merge or skip items, and do not wrap in extra commentary.`;
   return {
     system: baseSys,
-    user: JSON.stringify(texts),
+    user: JSON.stringify(texts.map((t, i) => ({ i, t }))),
     singleMode: false,
   };
 }
 
-function parseAiBatchOutput(rawOutput: string, expectedTexts: string[], singleMode: boolean): string[] {
+function parseAiBatchOutput(
+  rawOutput: string,
+  expectedTexts: string[],
+  singleMode: boolean,
+): { results: string[]; missingIndices: number[] } {
   const cleaned = rawOutput.trim();
   if (singleMode) {
-    return [cleaned.replace(/^```(?:json|text)?\s*/i, '').replace(/\s*```$/, '').trim()];
+    const one = cleaned.replace(/^```(?:json|text)?\s*/i, '').replace(/\s*```$/, '').trim();
+    return {
+      results: [one || expectedTexts[0] || ''],
+      missingIndices: one ? [] : [0],
+    };
   }
 
-  // 提取 JSON 数组（兼容模型包裹 ```json ... ``` 代码块）
+  // 提取 JSON 数组（兼容模型包裹 ```json ... ``` 代码块，同时兼容 [{"i", "t"}] 与 ["..."] 两种格式）
   const stripped = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  const tryParse = (candidate: string): string[] | null => {
+  const tryParse = (candidate: string): { results: string[]; missingIndices: number[] } | null => {
     try {
       const parsed = JSON.parse(candidate) as unknown;
-      if (Array.isArray(parsed) && parsed.length === expectedTexts.length) {
-        return parsed.map((item, idx) => {
-          if (typeof item === 'string') return item;
-          if (item && typeof item === 'object' && 't' in item) return String((item as { t: unknown }).t);
-          return expectedTexts[idx]!;
-        });
+      if (!Array.isArray(parsed)) return null;
+      const out = new Array<string>(expectedTexts.length).fill('');
+      const filled = new Set<number>();
+
+      // 优先按索引对象 { i, t } 对齐（即使模型漏项也不发生错位）
+      const hasIndexedObj = parsed.some(
+        (item) => item && typeof item === 'object' && 'i' in item && 't' in item,
+      );
+      if (hasIndexedObj) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && 'i' in item && 't' in item) {
+            const idx = Number((item as { i: unknown }).i);
+            const val = String((item as { t: unknown }).t ?? '').trim();
+            if (Number.isInteger(idx) && idx >= 0 && idx < expectedTexts.length && val) {
+              out[idx] = val;
+              filled.add(idx);
+            }
+          }
+        }
+        const missingIndices: number[] = [];
+        for (let i = 0; i < expectedTexts.length; i++) {
+          if (!filled.has(i)) {
+            out[i] = expectedTexts[i]!;
+            missingIndices.push(i);
+          }
+        }
+        return { results: out, missingIndices };
+      }
+
+      if (parsed.length === expectedTexts.length) {
+        for (let idx = 0; idx < expectedTexts.length; idx++) {
+          const item = parsed[idx];
+          if (typeof item === 'string' && item.trim()) {
+            out[idx] = item.trim();
+            filled.add(idx);
+          } else if (item && typeof item === 'object' && 't' in item) {
+            out[idx] = String((item as { t: unknown }).t ?? '').trim();
+            filled.add(idx);
+          } else {
+            out[idx] = expectedTexts[idx]!;
+          }
+        }
+        const missingIndices = expectedTexts
+          .map((_, i) => i)
+          .filter((i) => !filled.has(i));
+        return { results: out, missingIndices };
       }
     } catch {
       // ignore
@@ -1121,8 +1296,38 @@ function parseAiBatchOutput(rawOutput: string, expectedTexts: string[], singleMo
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
-  if (lines.length === expectedTexts.length) return lines;
-  return expectedTexts.map((orig, i) => lines[i] ?? orig);
+  if (lines.length === expectedTexts.length) {
+    return { results: lines, missingIndices: [] };
+  }
+  const missingIndices: number[] = [];
+  const results = expectedTexts.map((orig, i) => {
+    if (lines[i]) return lines[i]!;
+    missingIndices.push(i);
+    return orig;
+  });
+  return { results, missingIndices };
+}
+
+async function resolveAiBatchWithMissingRetry(
+  rawContent: string,
+  texts: string[],
+  singleMode: boolean,
+  translateOne: (singleText: string) => Promise<string>,
+): Promise<string[]> {
+  const { results, missingIndices } = parseAiBatchOutput(rawContent, texts, singleMode);
+  if (!singleMode && missingIndices.length > 0 && missingIndices.length <= 6) {
+    await Promise.all(
+      missingIndices.map(async (idx) => {
+        try {
+          const one = await translateOne(texts[idx]!);
+          if (one.trim()) results[idx] = one.trim();
+        } catch {
+          // 保留原文兜底
+        }
+      }),
+    );
+  }
+  return results;
 }
 
 // 9a. OpenAI 及 12 家兼容服务商（OpenAI / DeepSeek / 通义千问 / 智谱 / Kimi / 豆包 / SiliconFlow / OpenRouter / Groq / Grok / Ollama / New API）
@@ -1167,7 +1372,10 @@ async function translateViaOpenAiCompatible(
   };
   const content = j.choices?.[0]?.message?.content ?? '';
   if (!content.trim()) throw new Error(`${meta.shortName} 返回内容为空`);
-  return parseAiBatchOutput(content, texts, singleMode);
+  return resolveAiBatchWithMissingRetry(content, texts, singleMode, async (one) => {
+    const res = await translateViaOpenAiCompatible([one], targetLang, meta, cred, doFetch);
+    return res[0] ?? one;
+  });
 }
 
 // 9b. Anthropic Claude 原生协议
@@ -1208,7 +1416,10 @@ async function translateViaAnthropic(
   const j = (await r.json()) as { content?: Array<{ type?: string; text?: string }> };
   const content = (j.content ?? []).map((c) => c.text ?? '').join('');
   if (!content.trim()) throw new Error('Claude 返回内容为空');
-  return parseAiBatchOutput(content, texts, singleMode);
+  return resolveAiBatchWithMissingRetry(content, texts, singleMode, async (one) => {
+    const res = await translateViaAnthropic([one], targetLang, meta, cred, doFetch);
+    return res[0] ?? one;
+  });
 }
 
 // 9c. Google Gemini 原生协议
@@ -1247,7 +1458,430 @@ async function translateViaGemini(
   };
   const content = (j.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? '').join('');
   if (!content.trim()) throw new Error('Gemini 返回内容为空');
-  return parseAiBatchOutput(content, texts, singleMode);
+  return resolveAiBatchWithMissingRetry(content, texts, singleMode, async (one) => {
+    const res = await translateViaGemini([one], targetLang, meta, cred, doFetch);
+    return res[0] ?? one;
+  });
+}
+
+// ============================ 图片 OCR + 翻译双引擎（多模态 AI 优先 + 免费 OCR 兜底） ============================
+
+export interface TranslateImageBox {
+  /** 归一化坐标 0..1 */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface TranslateImageRegion {
+  src: string;
+  dst: string;
+  box?: TranslateImageBox;
+}
+
+export interface TranslateImageResult {
+  regions: TranslateImageRegion[];
+  fullSrc: string;
+  fullDst: string;
+  provider: TranslateProviderId;
+  providerLabel: string;
+  engine: 'vision-ai' | 'ocr+translate';
+}
+
+export interface ExecuteImageTranslateOptions {
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  targetLang?: string;
+  overrideProvider?: TranslateProviderId;
+  overrideCredential?: TranslateProviderCredential;
+  vaultLocked?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } {
+  const m = dataUrl.match(/^data:([^;,]+);base64,(.+)$/i);
+  if (!m) throw new Error('图片数据格式无效');
+  return { mimeType: m[1]!, base64: m[2]! };
+}
+
+function supportsVisionModel(providerId: TranslateProviderId, model: string): boolean {
+  const m = model.toLowerCase();
+  if (providerId === 'gemini' || providerId === 'anthropic') return true;
+  if (providerId === 'openai') return /gpt-4o|gpt-4\.1|gpt-5|o1|o3|o4|vision/.test(m);
+  if (providerId === 'openrouter') return /gemini|gpt-4o|gpt-4\.1|claude-3|claude-sonnet|claude-opus|vl|vision/.test(m);
+  if (providerId === 'qwen') return /vl|omni/.test(m);
+  if (providerId === 'zhipu') return /4v|vision/.test(m);
+  if (providerId === 'doubao' || providerId === 'siliconflow' || providerId === 'xai' || providerId === 'ollama') {
+    return /vl|vision|llava|minicpm-v|gemma3|grok-2-vision|grok-4/.test(m);
+  }
+  if (providerId === 'custom-openai') return !/deepseek-chat|deepseek-reasoner/.test(m);
+  return false;
+}
+
+function buildVisionImagePrompt(targetLang: string): string {
+  const langDesc = langNameForPrompt(targetLang);
+  return (
+    `Extract all readable text blocks from this image and translate each block into ${langDesc}. ` +
+    `Return ONLY valid JSON in the form: ` +
+    `{"regions":[{"src":"original text","dst":"translated text","box":[ymin,xmin,ymax,xmax]}]}. ` +
+    `Coordinates in "box" must be integers in 0..1000 relative to image height/width. ` +
+    `Merge words on the same line/paragraph into coherent blocks. If there is no readable text, return {"regions":[]}.`
+  );
+}
+
+function parseVisionJsonOutput(raw: string): TranslateImageRegion[] {
+  const stripped = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const tryObj = (candidate: string): TranslateImageRegion[] | null => {
+    try {
+      const parsed = JSON.parse(candidate) as {
+        regions?: Array<{ src?: unknown; dst?: unknown; box?: unknown }>;
+      };
+      const arr = Array.isArray(parsed) ? parsed : parsed?.regions;
+      if (!Array.isArray(arr)) return null;
+      const out: TranslateImageRegion[] = [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const src = String((item as { src?: unknown }).src ?? '').trim();
+        const dst = String((item as { dst?: unknown }).dst ?? '').trim();
+        if (!src && !dst) continue;
+        let box: TranslateImageBox | undefined;
+        const b = (item as { box?: unknown }).box;
+        if (Array.isArray(b) && b.length === 4 && b.every((n) => Number.isFinite(Number(n)))) {
+          const [ymin, xmin, ymax, xmax] = b.map((n) => Number(n));
+          const scale = Math.max(ymin!, xmin!, ymax!, xmax!) > 1.5 ? 1000 : 1;
+          const x = Math.max(0, Math.min(1, xmin! / scale));
+          const y = Math.max(0, Math.min(1, ymin! / scale));
+          const w = Math.max(0.02, Math.min(1 - x, (xmax! - xmin!) / scale));
+          const h = Math.max(0.02, Math.min(1 - y, (ymax! - ymin!) / scale));
+          box = { x, y, w, h };
+        }
+        out.push({ src: src || dst, dst: dst || src, box });
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryObj(stripped);
+  if (direct) return direct;
+  const first = stripped.indexOf('{');
+  const last = stripped.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    const sub = tryObj(stripped.slice(first, last + 1));
+    if (sub) return sub;
+  }
+  return stripped ? [{ src: '', dst: stripped }] : [];
+}
+
+async function translateImageViaVisionAi(args: {
+  providerId: TranslateProviderId;
+  meta: TranslateProviderMeta;
+  cred: TranslateProviderCredential;
+  dataUrl: string;
+  targetLang: string;
+  doFetch: typeof fetch;
+}): Promise<TranslateImageRegion[]> {
+  const { providerId, meta, cred, dataUrl, targetLang, doFetch } = args;
+  const prompt = buildVisionImagePrompt(targetLang);
+  const { mimeType, base64 } = parseDataUrl(dataUrl);
+
+  if (meta.protocol === 'gemini') {
+    const key = cred.apiKey?.trim();
+    if (!key) throw new Error('未配置 Gemini API Key');
+    const rawBase = (cred.apiBase || meta.defaultBase || 'https://generativelanguage.googleapis.com/v1beta')
+      .trim()
+      .replace(/\/+$/, '');
+    const model = (cred.model || meta.defaultModel || 'gemini-2.5-flash').trim();
+    const endpoint = `${rawBase}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
+    const r = await doFetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: prompt }, { inlineData: { mimeType, data: base64 } }],
+          },
+        ],
+        generationConfig: { temperature: 0.1 },
+      }),
+      signal: AbortSignal.timeout(40_000),
+    });
+    if (!r.ok) throw new Error(`Gemini 视觉请求失败 (HTTP ${r.status})`);
+    const j = (await r.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const content = (j.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? '').join('');
+    return parseVisionJsonOutput(content);
+  }
+
+  if (meta.protocol === 'anthropic') {
+    const key = cred.apiKey?.trim();
+    if (!key) throw new Error('未配置 Claude API Key');
+    const rawBase = (cred.apiBase || meta.defaultBase || 'https://api.anthropic.com/v1')
+      .trim()
+      .replace(/\/+$/, '');
+    const endpoint = /\/messages$/i.test(rawBase) ? rawBase : `${rawBase}/messages`;
+    const model = (cred.model || meta.defaultModel || 'claude-3-5-haiku-latest').trim();
+    const r = await doFetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 4096,
+        temperature: 0.1,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: mimeType, data: base64 } },
+              { type: 'text', text: prompt },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(40_000),
+    });
+    if (!r.ok) throw new Error(`Claude 视觉请求失败 (HTTP ${r.status})`);
+    const j = (await r.json()) as { content?: Array<{ text?: string }> };
+    const content = (j.content ?? []).map((c) => c.text ?? '').join('');
+    return parseVisionJsonOutput(content);
+  }
+
+  // OpenAI 兼容视觉协议
+  const key = cred.apiKey?.trim();
+  if (meta.needsKey && !key) throw new Error(`未配置 ${meta.shortName} API Key`);
+  const rawBase = (cred.apiBase || meta.defaultBase || 'https://api.openai.com/v1')
+    .trim()
+    .replace(/\/+$/, '');
+  const endpoint = /\/chat\/completions$/i.test(rawBase) ? rawBase : `${rawBase}/chat/completions`;
+  const model = (cred.model || meta.defaultModel || 'gpt-4o-mini').trim();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const r = await doFetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model,
+      temperature: 0.1,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: dataUrl } },
+          ],
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(40_000),
+  });
+  if (!r.ok) throw new Error(`${meta.shortName} 视觉请求失败 (HTTP ${r.status})`);
+  const j = (await r.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = j.choices?.[0]?.message?.content ?? '';
+  return parseVisionJsonOutput(content);
+}
+
+interface OcrSpaceWord {
+  WordText?: string;
+  Left?: number;
+  Top?: number;
+  Height?: number;
+  Width?: number;
+}
+
+interface OcrSpaceLine {
+  LineText?: string;
+  MinTop?: number;
+  MaxHeight?: number;
+  Words?: OcrSpaceWord[];
+}
+
+interface OcrSpaceResponse {
+  IsErroredOnProcessing?: boolean;
+  ErrorMessage?: string[] | string;
+  ParsedResults?: Array<{
+    ParsedText?: string;
+    TextOverlay?: { Lines?: OcrSpaceLine[] };
+  }>;
+}
+
+async function extractTextViaFreeOcr(
+  dataUrl: string,
+  imgWidth: number | undefined,
+  imgHeight: number | undefined,
+  doFetch: typeof fetch,
+): Promise<Array<{ src: string; box?: TranslateImageBox }>> {
+  const params = new URLSearchParams({
+    apikey: 'helloworld',
+    language: 'auto',
+    OCREngine: '2',
+    isOverlayRequired: 'true',
+    scale: 'true',
+    base64Image: dataUrl,
+  });
+  const r = await doFetch('https://api.ocr.space/parse/image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+    signal: AbortSignal.timeout(25_000),
+  });
+  if (!r.ok) throw new Error(`图片 OCR 识别失败 (HTTP ${r.status})`);
+  const j = (await r.json()) as OcrSpaceResponse;
+  if (j.IsErroredOnProcessing) {
+    const errText = Array.isArray(j.ErrorMessage) ? j.ErrorMessage.join('; ') : String(j.ErrorMessage || 'OCR 处理异常');
+    throw new Error(`图片识别失败：${errText}`);
+  }
+  const first = j.ParsedResults?.[0];
+  const lines = first?.TextOverlay?.Lines ?? [];
+  const regions: Array<{ src: string; box?: TranslateImageBox }> = [];
+
+  if (lines.length > 0) {
+    // 若未提供图片像素尺寸，用所有文字框右/下边界做下界兜底
+    let maxRight = imgWidth && imgWidth > 0 ? imgWidth : 0;
+    let maxBottom = imgHeight && imgHeight > 0 ? imgHeight : 0;
+    const rawBoxes = lines.map((ln) => {
+      const words = ln.Words ?? [];
+      let left = Number.POSITIVE_INFINITY;
+      let right = 0;
+      let top = Number(ln.MinTop ?? Number.POSITIVE_INFINITY);
+      let bottom = 0;
+      for (const w of words) {
+        const wl = Number(w.Left ?? 0);
+        const wt = Number(w.Top ?? 0);
+        const ww = Number(w.Width ?? 0);
+        const wh = Number(w.Height ?? 0);
+        if (wl < left) left = wl;
+        if (wl + ww > right) right = wl + ww;
+        if (wt < top) top = wt;
+        if (wt + wh > bottom) bottom = wt + wh;
+      }
+      if (!Number.isFinite(top)) top = 0;
+      if (bottom <= top) bottom = top + Number(ln.MaxHeight ?? 20);
+      if (!Number.isFinite(left)) left = 0;
+      if (right <= left) right = left + 120;
+      if (right > maxRight) maxRight = right;
+      if (bottom > maxBottom) maxBottom = bottom;
+      return { text: String(ln.LineText ?? '').trim(), left, top, right, bottom };
+    });
+
+    const W = Math.max(1, maxRight);
+    const H = Math.max(1, maxBottom);
+    for (const b of rawBoxes) {
+      if (!b.text) continue;
+      regions.push({
+        src: b.text,
+        box: {
+          x: Math.max(0, Math.min(0.98, b.left / W)),
+          y: Math.max(0, Math.min(0.98, b.top / H)),
+          w: Math.max(0.03, Math.min(1, (b.right - b.left) / W)),
+          h: Math.max(0.02, Math.min(1, (b.bottom - b.top) / H)),
+        },
+      });
+    }
+    return regions;
+  }
+
+  const fallbackText = (first?.ParsedText ?? '').trim();
+  if (!fallbackText) return [];
+  return fallbackText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((src) => ({ src }));
+}
+
+export async function translateImage(
+  opts: ExecuteImageTranslateOptions,
+  rawSettings?: TranslateSettings,
+): Promise<TranslateImageResult> {
+  const settings = normalizeTranslateSettings(rawSettings);
+  const doFetch = opts.fetchImpl ?? fetch;
+  const targetLang = opts.targetLang || settings.targetLang || 'zh-CN';
+  const providerId = opts.overrideProvider ?? settings.provider;
+  const meta = getProviderMeta(providerId);
+  const cred: TranslateProviderCredential = {
+    ...(settings.providers[providerId] ?? {}),
+    ...(opts.overrideCredential ?? {}),
+  };
+  const model = (cred.model || meta.defaultModel || '').trim();
+
+  // 1. 优先尝试当前激活的多模态视觉 AI 渠道（一步 OCR + 翻译 + 坐标框）
+  const hasVisionAuth = !meta.needsKey || Boolean(cred.apiKey?.trim());
+  const canTryVision =
+    meta.category === 'ai' &&
+    (!opts.vaultLocked || Boolean(opts.overrideCredential?.apiKey) || !meta.needsKey) &&
+    hasVisionAuth &&
+    supportsVisionModel(providerId, model);
+
+  if (canTryVision) {
+    try {
+      const regions = await translateImageViaVisionAi({
+        providerId,
+        meta,
+        cred,
+        dataUrl: opts.dataUrl,
+        targetLang,
+        doFetch,
+      });
+      return {
+        regions,
+        fullSrc: regions.map((r) => r.src).filter(Boolean).join('\n'),
+        fullDst: regions.map((r) => r.dst).filter(Boolean).join('\n'),
+        provider: providerId,
+        providerLabel: meta.shortName,
+        engine: 'vision-ai',
+      };
+    } catch {
+      // 若当前自定义模型不支持 vision，平滑降级到免费 OCR + 激活文本翻译渠道
+    }
+  }
+
+  // 2. 免费免配 OCR 提取文字与坐标框 + 调用用户当前选定翻译渠道翻译
+  const ocrRegions = await extractTextViaFreeOcr(opts.dataUrl, opts.width, opts.height, doFetch);
+  if (ocrRegions.length === 0) {
+    return {
+      regions: [],
+      fullSrc: '',
+      fullDst: '',
+      provider: providerId,
+      providerLabel: meta.shortName,
+      engine: 'ocr+translate',
+    };
+  }
+
+  const translated = await translateTexts(
+    {
+      texts: ocrRegions.map((r) => r.src),
+      targetLang,
+      overrideProvider: opts.overrideProvider,
+      overrideCredential: opts.overrideCredential,
+      vaultLocked: opts.vaultLocked,
+      fetchImpl: doFetch,
+    },
+    rawSettings,
+  );
+  const usedMeta = getProviderMeta(translated.provider);
+  const regions: TranslateImageRegion[] = ocrRegions.map((r, i) => ({
+    src: r.src,
+    dst: (translated.translations[i] ?? r.src).trim(),
+    box: r.box,
+  }));
+  return {
+    regions,
+    fullSrc: regions.map((r) => r.src).join('\n'),
+    fullDst: regions.map((r) => r.dst).join('\n'),
+    provider: translated.provider,
+    providerLabel: usedMeta.shortName,
+    engine: 'ocr+translate',
+  };
 }
 
 // ============================ 零依赖加密哈希工具（百度 MD5 & 有道 SHA-256） ============================
